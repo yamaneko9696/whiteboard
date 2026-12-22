@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>白板補正</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <label class="button">写真を撮る<input id="camera" type="file" accept="image/*" capture="environment" disabled></label>
+  <label class="button">写真を選ぶ<input id="album" type="file" accept="image/*" disabled></label>
+</header>
+<main><canvas id="view" aria-label="写真と四隅"></canvas></main>
+<p id="status" role="status">準備中…</p>
+<footer>
+  <button id="auto" disabled>四隅を自動</button>
+  <button id="manual" disabled>四隅を手動</button>
+  <button id="toggle" disabled>補正後</button>
+  <button id="run" class="main" disabled>補正する</button>
+  <button id="save" class="main" disabled>保存</button>
+</footer>
+<script src="lib/opencv.js"></script>
+<script src="board.js"></script>
+<script src="detector.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

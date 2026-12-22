@@ -1,0 +1,118 @@
+'use strict';
+/* 画像処理。Java版 BoardProcessor.java を移したもの。色の順番だけ違う(Java は BGR、こちらは RGB)。 */
+const Board = (() => {
+  const OUTPUT_WIDTH = 2000; // 文字を消すカーネル(13px)などの値が、この幅を前提にしている
+
+  const clip01 = v => Math.max(0, Math.min(1, v));
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const luma = (r, g, b) => 0.299 * r + 0.587 * g + 0.114 * b;
+  const auto = () => new cv.Size(0, 0);
+
+  /** 四隅(左上, 右上, 右下, 左下)の辺の長さから、出力の大きさを見積もる。実寸比ではなく目安。 */
+  function outputSize(c) {
+    const w = Math.max(dist(c[0], c[1]), dist(c[3], c[2]));
+    const h = Math.max(dist(c[0], c[3]), dist(c[1], c[2]));
+    return { width: OUTPUT_WIDTH, height: Math.max(100, Math.min(4000, Math.round(OUTPUT_WIDTH * h / w))) };
+  }
+
+  /** 射影変換で正面向きにする。 */
+  function rectify(im, c, size) {
+    const r = size.width - 1, b = size.height - 1;
+    const src = cv.matFromArray(4, 1, cv.CV_32FC2, c.flatMap(p => [p.x, p.y]));
+    const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, r, 0, r, b, 0, b]);
+    const m = cv.getPerspectiveTransform(src, dst), out = new cv.Mat();
+    cv.warpPerspective(im, out, m, new cv.Size(size.width, size.height), cv.INTER_CUBIC);
+    src.delete(); dst.delete(); m.delete();
+    return out;
+  }
+
+  /** 細い線(文字)を消して、背景の明るさだけを推定する。 */
+  function background(im) {
+    const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(13, 13)), out = new cv.Mat();
+    cv.morphologyEx(im, out, cv.MORPH_CLOSE, k);
+    cv.GaussianBlur(out, out, auto(), 2);
+    k.delete();
+    return out;
+  }
+
+  /** 色味(各色と明るさの差)。写真のざらつきを拾わないように少しぼかす。 */
+  function tint(s, b, rows, cols) {
+    const m = new cv.Mat(rows, cols, cv.CV_32FC3), d = m.data32F;
+    for (let i = 0; i < d.length; i += 3) {
+      const r0 = clip01(s[i] / Math.max(b[i], 1));
+      const g0 = clip01(s[i + 1] / Math.max(b[i + 1], 1));
+      const b0 = clip01(s[i + 2] / Math.max(b[i + 2], 1));
+      const y = luma(r0, g0, b0);
+      d[i] = r0 - y; d[i + 1] = g0 - y; d[i + 2] = b0 - y;
+    }
+    cv.GaussianBlur(m, m, auto(), 1.5);
+    const out = new Float32Array(m.data32F); // OpenCV のメモリは後で動くことがあるので写しておく
+    m.delete();
+    return out;
+  }
+
+  /** 写真 / 背景 で明るさのむらを消し、反射の中ほど文字を濃くする。色のある線は、濃くせず色味を残す。 */
+  function flatten(im) {
+    const bg = background(im), bgGray = new cv.Mat(), smooth = new cv.Mat();
+    cv.cvtColor(bg, bgGray, cv.COLOR_RGB2GRAY);
+    cv.GaussianBlur(im, smooth, auto(), 0.6);
+    const s = new Uint8Array(smooth.data), b = new Uint8Array(bg.data), g = new Uint8Array(bgGray.data);
+    const rows = im.rows, cols = im.cols;
+    bg.delete(); bgGray.delete(); smooth.delete();
+
+    const t = tint(s, b, rows, cols);
+    const out = new ImageData(cols, rows), o = out.data;
+    for (let p = 0; p < g.length; p++) {
+      const i = p * 3, glare = clip01((g[p] - 190) / 50); // 0 = 反射なし, 1 = 強い反射
+      const power = 1.7 + 2.3 * glare, lift = 0.012 + 0.012 * glare;
+      const r0 = clip01(s[i] / Math.max(b[i], 1) + lift);
+      const r1 = clip01(s[i + 1] / Math.max(b[i + 1], 1) + lift);
+      const r2 = clip01(s[i + 2] / Math.max(b[i + 2], 1) + lift);
+      const t0 = t[i], t1 = t[i + 1], t2 = t[i + 2];
+      const spread = Math.max(t0, t1, t2) - Math.min(t0, t1, t2);
+      // 0 = 黒い線や背景, 1 = 赤や青の線。緑寄りの色味は写真のノイズに多いので使わない
+      const colored = t1 >= Math.max(t0, t2) ? 0 : clip01((spread - 0.03) / 0.04);
+      const light = colored > 0 ? Math.pow(luma(r0, r1, r2), 0.8) : 0;
+      const mix = (r, c) => {
+        const black = Math.pow(r, power);
+        return Math.trunc(246 * (black + (clip01(light + 7 * c) - black) * colored));
+      };
+      const q = p * 4;
+      o[q] = mix(r0, t0); o[q + 1] = mix(r1, t1); o[q + 2] = mix(r2, t2); o[q + 3] = 255;
+    }
+    return out;
+  }
+
+  /** ImageData と四隅から、補正後の ImageData を作る。 */
+  function correct(imageData, corners) {
+    const im = toRgb(imageData), flat = rectify(im, corners, outputSize(corners));
+    im.delete();
+    try { return flatten(flat); } finally { flat.delete(); }
+  }
+
+  function toRgb(imageData) {
+    const rgba = cv.matFromImageData(imageData), rgb = new cv.Mat();
+    cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
+    rgba.delete();
+    return rgb;
+  }
+
+  /** どの順で選ばれた4点でも、左上, 右上, 右下, 左下 の順に並べる。 */
+  function sortCorners(pts) {
+    const cx = pts.reduce((a, p) => a + p.x, 0) / pts.length, cy = pts.reduce((a, p) => a + p.y, 0) / pts.length;
+    const s = [...pts].sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+    let first = 0;
+    s.forEach((p, i) => { if (p.x + p.y < s[first].x + s[first].y) first = i; });
+    return s.map((_, i) => s[(first + i) % s.length]);
+  }
+
+  /** へこみや重なりがなく、つぶれていない四角形か。sortCorners の後の4点を渡す。 */
+  function isUsable(c) {
+    return c.length === 4 && c.every((a, i) => {
+      const b = c[(i + 1) % 4], d = c[(i + 2) % 4];
+      return dist(a, b) >= 20 && (b.x - a.x) * (d.y - b.y) - (b.y - a.y) * (d.x - b.x) >= 400;
+    });
+  }
+
+  return { outputSize, rectify, flatten, correct, toRgb, sortCorners, isUsable };
+})();

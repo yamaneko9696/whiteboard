@@ -1,0 +1,139 @@
+'use strict';
+/* 白板の四隅を自動で探す。Java版 CornerDetector.java を移したもの。
+   枠のまっすぐな線を集め、「内側が明るく外側が暗い」線で4辺が囲まれた、大きな四角形を選ぶ。 */
+const Detector = (() => {
+  const WORK = 800;            // 縮小した長辺(px)。以下の値はこの大きさが前提
+  const KEEP = 22;             // 各辺で残す線の候補数
+  const BORDER_SUPPORT = 0.45; // 写真の端を辺として使うときの点数
+  const AREA_WEIGHT = 2.4;     // 大きいほど、1段だけより上下2段をまとめて選ぶ
+  const TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3;
+
+  /** @return {左上, 右上, 右下, 左下} の配列。見つからなければ null */
+  function detect(imageData) {
+    const { width, height } = imageData, s = WORK / Math.max(width, height);
+    const rgba = cv.matFromImageData(imageData), gray = new cv.Mat(), small = new cv.Mat();
+    const edges = new cv.Mat(), found = new cv.Mat();
+    try {
+      cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+      cv.resize(gray, small, new cv.Size(Math.round(width * s), Math.round(height * s)), 0, 0, cv.INTER_AREA);
+      cv.GaussianBlur(small, small, new cv.Size(0, 0), 0.8);
+      cv.Canny(small, edges, 30, 90);
+      cv.HoughLinesP(edges, found, 1, Math.PI / 360, 50, 70, 12);
+      const c = search(new Uint8Array(small.data), small.cols, small.rows, new Int32Array(found.data32S));
+      return c && c.map(p => ({
+        x: Math.max(0, Math.min(width - 1, p.x / s)),
+        y: Math.max(0, Math.min(height - 1, p.y / s)),
+      }));
+    } finally {
+      for (const m of [rgba, gray, small, edges, found]) m.delete();
+    }
+  }
+
+  // 直線は、横向きなら y = a*x + b、縦向きなら x = a*y + b
+  function search(gray, w, h, segments) {
+    const at = (x, y) => gray[Math.max(0, Math.min(h - 1, y)) * w + Math.max(0, Math.min(w - 1, x))];
+
+    /** この点のすぐ近くに、内側が明るく外側が暗い境目があるか。 */
+    function edge(x, y, side) {
+      const ix = side === LEFT ? 1 : side === RIGHT ? -1 : 0, iy = side === TOP ? 1 : side === BOTTOM ? -1 : 0;
+      const px = Math.round(x), py = Math.round(y);
+      for (let o = -2; o <= 2; o++) {
+        const cx = px + ix * o, cy = py + iy * o;
+        if (at(cx + 2 * ix, cy + 2 * iy) - at(cx - 2 * ix, cy - 2 * iy) > 18) return true;
+      }
+      return false;
+    }
+
+    /** 辺のうち、枠の線が見えている割合。 */
+    function support(p, q, side, line) {
+      if (line.border) return BORDER_SUPPORT;
+      const n = 50;
+      let hit = 0;
+      for (let i = 0; i < n; i++) {
+        const f = (i + 0.5) / n;
+        if (edge(p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, side)) hit++;
+      }
+      return hit / n;
+    }
+
+    function candidates(side) {
+      const flat = side === TOP || side === BOTTOM, n = flat ? w : h, all = [];
+      for (let i = 0; i < segments.length; i += 4) {
+        const [x0, y0, x1, y1] = segments.subarray(i, i + 4), dx = x1 - x0, dy = y1 - y0;
+        if (flat ? Math.abs(dy) > 0.6 * Math.abs(dx) : Math.abs(dx) > 0.5 * Math.abs(dy)) continue;
+        const a = flat ? dy / dx : dx / dy, b = flat ? y0 - a * x0 : x0 - a * y0;
+        let score = 0;
+        for (let k = 0; k < n; k += 6) if (flat ? edge(k, a * k + b, side) : edge(a * k + b, k, side)) score++;
+        all.push({ a, b, score, border: false });
+      }
+      all.sort((p, q) => q.score - p.score);
+      const keep = [];
+      for (const l of all) {
+        if (!keep.some(k => Math.abs(l.b - k.b) < 4 && Math.abs(l.a * n + l.b - k.a * n - k.b) < 4)) keep.push(l);
+        if (keep.length === KEEP) break;
+      }
+      keep.push({ a: 0, b: side === TOP || side === LEFT ? 0 : (flat ? h : w) - 1, score: 0, border: true });
+      return keep;
+    }
+
+    const outside = p => {
+      const m = 0.03 * w;
+      return p.x < -m || p.y < -m || p.x > w - 1 + m || p.y > h - 1 + m;
+    };
+
+    const sides = [TOP, RIGHT, BOTTOM, LEFT].map(candidates);
+    let best = null, bestScore = 0;
+    for (const t of sides[TOP]) for (const b of sides[BOTTOM]) {
+      if (b.a * w / 2 + b.b - t.a * w / 2 - t.b < 0.3 * h) continue;
+      for (const l of sides[LEFT]) {
+        const tl = cross(t, l), bl = cross(b, l);
+        if (outside(tl) || outside(bl) || bl.y - tl.y < 0.25 * h) continue;
+        const sl = support(tl, bl, LEFT, l);
+        if (sl < 0.35) continue;
+        for (const r of sides[RIGHT]) {
+          if (t.border + r.border + b.border + l.border > 2) continue; // 写真の端ばかりでは、白板を見つけたことにならない
+          const tr = cross(t, r), br = cross(b, r);
+          if (outside(tr) || outside(br) || br.y - tr.y < 0.2 * h) continue;
+          if (tr.x - tl.x < 0.4 * w || br.x - bl.x < 0.4 * w) continue;
+          const st = support(tl, tr, TOP, t), sb = support(bl, br, BOTTOM, b), sr = support(tr, br, RIGHT, r);
+          if (Math.min(st, sb, sr) < 0.35) continue;
+          const score = st + sb + sl + sr + AREA_WEIGHT * area(tl, tr, br, bl) / (w * h);
+          if (score > bestScore) { bestScore = score; best = [t, r, b, l]; }
+        }
+      }
+    }
+    if (!best) return null;
+
+    /** 枠の外側の線を選んでいたら、すぐ内側にある平行な線(枠と板の境目)へ寄せる。 */
+    for (let side = 0; side < 4; side++) {
+      const limit = 0.035 * w, from = corners(best), j = (side + 1) % 4;
+      let moved = 0, chosen = best[side];
+      for (const l of sides[side]) {
+        if (l.border) continue;
+        const q = [...best];
+        q[side] = l;
+        const to = corners(q), d1 = inward(from[side], to[side], side), d2 = inward(from[j], to[j], side);
+        if (d1 < -1 || d2 < -1 || d1 > limit || d2 > limit || d1 + d2 <= moved) continue;
+        if (support(to[side], to[j], side, l) < 0.6) continue;
+        moved = d1 + d2;
+        chosen = l;
+      }
+      best[side] = chosen;
+    }
+    return corners(best);
+  }
+
+  const corners = q => [cross(q[TOP], q[LEFT]), cross(q[TOP], q[RIGHT]), cross(q[BOTTOM], q[RIGHT]), cross(q[BOTTOM], q[LEFT])];
+
+  const inward = (from, to, side) =>
+    side === TOP ? to.y - from.y : side === BOTTOM ? from.y - to.y : side === LEFT ? to.x - from.x : from.x - to.x;
+
+  function cross(flat, steep) {
+    const y = (flat.a * steep.b + flat.b) / (1 - flat.a * steep.a);
+    return { x: steep.a * y + steep.b, y };
+  }
+
+  const area = (a, b, c, d) => Math.abs((c.x - a.x) * (d.y - b.y) - (d.x - b.x) * (c.y - a.y)) / 2;
+
+  return { detect };
+})();
