@@ -18,11 +18,13 @@
   <button id="manual" disabled>四隅を手動</button>
   <button id="toggle" disabled>補正後</button>
   <button id="run" class="main" disabled>補正する</button>
+  <label class="button main">2枚目で補う<input id="second" type="file" accept="image/*" disabled></label>
   <button id="save" class="main" disabled>保存</button>
 </footer>
 <script src="lib/opencv.js"></script>
 <script src="board.js"></script>
 <script src="detector.js"></script>
+<script src="fill.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

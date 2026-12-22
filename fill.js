@@ -1,0 +1,254 @@
+'use strict';
+/* 2枚目での補完。whiteboard_prototype.py の align / fill を移し、次を足したもの。
+   - 四隅が多少ずれていても合うように、粗い位置合わせを先に行う
+   - 反射は、決まった明るさではなく「上下より明るい横長の帯」として探す
+   埋められない場所は、推測で書き足さず、色と斜線で知らせる。 */
+const Fill = (() => {
+  const GLARE_RISE = 20;   // 上下の板よりこれだけ明るければ反射とみなす
+  const BAND = 200;        // 反射の帯の太さの上限(px)
+  const BAND_LENGTH = 160; // 反射の帯の長さの下限(px)。文字の周りの明るい所を反射と間違えないため
+  const MIN_AGREE = 0.35;  // 文字のある区画のうち、2枚で一致すべき割合。下回れば別の板書とみなす
+  const INK = 0.05;        // これより濃ければ、1枚目に文字が見えているとみなす
+  const MAX_ERROR = 3;     // 位置合わせの残り誤差の上限(px)。超えたら合成しない
+  const W = 2000;
+
+  const clip01 = v => Math.max(0, Math.min(1, v));
+  const size = (w, h) => new cv.Size(w, h);
+
+  /** 使い終わった Mat をまとめて消す。OpenCV.js は自動では消してくれない。 */
+  function scope(task) {
+    const used = [], keep = m => { used.push(m); return m; };
+    try { return task(keep); } finally { used.forEach(m => m.delete()); }
+  }
+
+  /** 文字の濃さ(少しぼかしたもの)と、背景の明るさ。 */
+  function inkAndBackground(rgb) {
+    return scope(keep => {
+      const y = keep(new cv.Mat()), bg = keep(Board.backgroundOf(rgb, y));
+      const ink = new cv.Mat(rgb.rows, rgb.cols, cv.CV_32F), d = ink.data32F, a = y.data, b = bg.data;
+      for (let i = 0; i < d.length; i++) d[i] = Math.max(0, Math.min(0.35, 1 - a[i] / Math.max(b[i], 1)));
+      cv.GaussianBlur(ink, ink, size(0, 0), 2);
+      return { ink, bg: new Uint8Array(bg.data) };
+    });
+  }
+
+  /** 小さな区画ごとに、文字の濃さの似た場所を探す。 */
+  function matchBlocks(ref, mov, { hw, hh, stepX, stepY, reach }) {
+    const w = ref.cols, h = ref.rows, pairs = [];
+    pairs.tested = 0;
+    const mean = new cv.Mat(), dev = new cv.Mat(), score = new cv.Mat();
+    for (let cy = hh; cy + hh <= h; cy += stepY) for (let cx = hw; cx + hw <= w; cx += stepX) {
+      const t = ref.roi(new cv.Rect(cx - hw, cy - hh, hw * 2, hh * 2));
+      cv.meanStdDev(t, mean, dev);
+      if (dev.data64F[0] >= 0.012) { // 文字がない区画は使わない
+        pairs.tested++;
+        const x0 = Math.max(cx - hw - reach, 0), x1 = Math.min(cx + hw + reach, w);
+        const y0 = Math.max(cy - hh - reach, 0), y1 = Math.min(cy + hh + reach, h);
+        const area = mov.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0));
+        cv.matchTemplate(area, t, score, cv.TM_CCOEFF_NORMED);
+        const m = cv.minMaxLoc(score);
+        if (m.maxVal > 0.6) pairs.push({ x: cx, y: cy, u: x0 + m.maxLoc.x + hw, v: y0 + m.maxLoc.y + hh });
+        area.delete();
+      }
+      t.delete();
+    }
+    mean.delete(); dev.delete(); score.delete();
+    return pairs;
+  }
+
+  function homography(pairs, limit) {
+    if (pairs.length < 12) return null;
+    return scope(keep => {
+      const p = keep(cv.matFromArray(pairs.length, 1, cv.CV_32FC2, pairs.flatMap(q => [q.x, q.y])));
+      const q = keep(cv.matFromArray(pairs.length, 1, cv.CV_32FC2, pairs.flatMap(r => [r.u, r.v])));
+      const m = keep(cv.findHomography(p, q, cv.RANSAC, limit));
+      return m.rows === 3 ? Array.from(m.data64F) : null;
+    });
+  }
+
+  function apply(m, x, y) {
+    const d = m[6] * x + m[7] * y + m[8];
+    return [(m[0] * x + m[1] * y + m[2]) / d, (m[3] * x + m[4] * y + m[5]) / d];
+  }
+
+  const features = (x, y) => [1, x, y, x * x, x * y, y * y, x * x * x, x * x * y];
+
+  /** 最小二乗。各行の features に対する係数を2組(横ずれ, 縦ずれ)返す。 */
+  function leastSquares(rows, targets) {
+    const n = 8, a = Array.from({ length: n }, () => new Float64Array(n + 2));
+    rows.forEach((f, k) => {
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < n; j++) a[i][j] += f[i] * f[j];
+        a[i][n] += f[i] * targets[k][0];
+        a[i][n + 1] += f[i] * targets[k][1];
+      }
+    });
+    for (let i = 0; i < n; i++) a[i][i] += 1e-3; // 文字が片側に寄っていても暴れないように
+    for (let i = 0; i < n; i++) {
+      let p = i;
+      for (let r = i + 1; r < n; r++) if (Math.abs(a[r][i]) > Math.abs(a[p][i])) p = r;
+      [a[i], a[p]] = [a[p], a[i]];
+      for (let r = 0; r < n; r++) {
+        if (r === i) continue;
+        const f = a[r][i] / a[i][i];
+        for (let c = i; c < n + 2; c++) a[r][c] -= f * a[i][c];
+      }
+    }
+    return [0, 1].map(t => a.map((row, i) => row[n + t] / row[i]));
+  }
+
+  const median = v => [...v].sort((p, q) => p - q)[v.length >> 1];
+
+  /** second を base に重ねる対応を求める: 粗い位置合わせ → ホモグラフィ + 3次までのなめらかなずれ。 */
+  function align(base, second) {
+    const w = base.cols, h = base.rows;
+    const coarse = scope(keep => {
+      const a = keep(new cv.Mat()), b = keep(new cv.Mat()), s = size(w / 4, Math.round(h / 4));
+      cv.resize(base, a, s, 0, 0, cv.INTER_AREA);
+      cv.resize(second, b, s, 0, 0, cv.INTER_AREA);
+      const pairs = matchBlocks(a, b, { hw: 30, hh: 18, stepX: 24, stepY: 18, reach: 50 });
+      return homography(pairs.map(p => ({ x: p.x * 4, y: p.y * 4, u: p.u * 4, v: p.v * 4 })), 12);
+    });
+    if (!coarse) return null;
+
+    return scope(keep => {
+      const m0 = keep(cv.matFromArray(3, 3, cv.CV_64F, coarse)), moved = keep(new cv.Mat());
+      cv.warpPerspective(second, moved, m0, size(w, h), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP);
+      const k = Math.max(1, Math.sqrt(h / 560)); // 縦に長い画像でも、区画の数が増えすぎないように
+      const found = matchBlocks(base, moved, { hw: 50, hh: 28, stepX: Math.round(50 * k), stepY: Math.round(35 * k), reach: 24 });
+      const pairs = found.map(p => { const [u, v] = apply(coarse, p.u, p.v); return { ...p, u, v }; });
+      const m = homography(pairs, 4);
+      if (!m) return null;
+      const f = p => features(p.x / (w / 2) - 1, p.y / (h / 2) - 1);
+      const err = p => { const [u, v] = apply(m, p.x, p.y); return [p.u - u, p.v - v]; };
+      const good = pairs.filter(p => Math.hypot(...err(p)) < 10);
+      if (good.length < 12 || good.length < found.tested * MIN_AGREE) return null;
+      const c = leastSquares(good.map(f), good.map(err));
+      const dot = (q, r) => q.reduce((s, v, i) => s + v * r[i], 0);
+      const error = median(good.map(p => { const e = err(p), g = f(p); return Math.hypot(e[0] - dot(g, c[0]), e[1] - dot(g, c[1])); }));
+      return error > MAX_ERROR ? null : { m, c, error, agree: good.length / found.tested };
+    });
+  }
+
+  /** second(正面向き)を base の位置へ動かす。写っていない所は valid が 0。 */
+  function move(second, w, h, { m, c }) {
+    return scope(keep => {
+      const mx = keep(new cv.Mat(h, w, cv.CV_32F)), my = keep(new cv.Mat(h, w, cv.CV_32F));
+      const valid = new Uint8Array(w * h), a = mx.data32F, b = my.data32F;
+      for (let y = 0, i = 0; y < h; y++) {
+        const fy = y / (h / 2) - 1;
+        for (let x = 0; x < w; x++, i++) {
+          const fx = x / (w / 2) - 1, d = m[6] * x + m[7] * y + m[8], xx = fx * fx;
+          const e = k => k[0] + k[1] * fx + k[2] * fy + k[3] * xx + k[4] * fx * fy + k[5] * fy * fy + k[6] * xx * fx + k[7] * xx * fy;
+          a[i] = (m[0] * x + m[1] * y + m[2]) / d + e(c[0]);
+          b[i] = (m[3] * x + m[4] * y + m[5]) / d + e(c[1]);
+          valid[i] = a[i] >= 0 && b[i] >= 0 && a[i] <= second.cols - 1 && b[i] <= second.rows - 1 ? 1 : 0;
+        }
+      }
+      const out = new cv.Mat();
+      cv.remap(second, out, mx, my, cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+      return { out, valid };
+    });
+  }
+
+  function blurred(values, w, h, sigma) {
+    return scope(keep => {
+      const m = keep(new cv.Mat(h, w, cv.CV_32F));
+      m.data32F.set(values);
+      cv.GaussianBlur(m, m, size(0, 0), sigma);
+      return new Float32Array(m.data32F);
+    });
+  }
+
+  /** 反射の帯。0〜1。 */
+  function glareMap(bg, w, h) {
+    const mid = middle(bg);
+    const rise = scope(keep => {
+      const full = keep(new cv.Mat(h, w, cv.CV_8U)), small = keep(new cv.Mat()), low = keep(new cv.Mat());
+      full.data.set(bg);
+      cv.resize(full, small, size(w / 4, Math.round(h / 4)), 0, 0, cv.INTER_AREA);
+      const k = keep(cv.Mat.ones(BAND / 4 + 1, 1, cv.CV_8U));
+      cv.morphologyEx(small, low, cv.MORPH_OPEN, k);
+      cv.GaussianBlur(low, low, size(0, 0), 3);
+      cv.resize(low, full, size(w, h), 0, 0, cv.INTER_LINEAR);
+      const over = full.data;
+      for (let i = 0; i < over.length; i++) over[i] = bg[i] - over[i] > GLARE_RISE && bg[i] > mid ? 255 : 0;
+      cv.resize(full, small, size(w / 4, Math.round(h / 4)), 0, 0, cv.INTER_AREA);
+      cv.threshold(small, small, 127, 255, cv.THRESH_BINARY);
+      const band = keep(cv.Mat.ones(5, BAND_LENGTH / 4 + 1, cv.CV_8U)); // 太さ20px以上、長さ160px以上の帯だけ残す
+      cv.morphologyEx(small, small, cv.MORPH_OPEN, band);
+      cv.resize(small, full, size(w, h), 0, 0, cv.INTER_LINEAR);
+      return Float32Array.from(full.data, v => v > 127 ? 1 : 0);
+    });
+    return blurred(rise, w, h, 6);
+  }
+
+  function middle(bytes) {
+    const n = new Uint32Array(256);
+    for (const v of bytes) n[v]++;
+    let sum = 0, v = 0;
+    while ((sum += n[v]) < bytes.length / 2) v++;
+    return v;
+  }
+
+  /**
+   * base の反射した所のうち、second のほうが反射の弱い所だけを second で補う。
+   * @return { filled, marked, glare, done, left, error } 割合は 0〜1(画像全体に対して)。位置が合わなければ null
+   */
+  function combine(baseData, baseCorners, secondData, secondCorners) {
+    const s = Board.outputSize(baseCorners), w = s.width, h = s.height;
+    return scope(keep => {
+      const a = keep(Board.toRgb(baseData)), b = keep(Board.toRgb(secondData));
+      const base = keep(Board.rectify(a, baseCorners, s)), raw = keep(Board.rectify(b, secondCorners, s));
+      const ia = inkAndBackground(base), ib = inkAndBackground(raw);
+      keep(ia.ink); keep(ib.ink);
+      const fit = align(ia.ink, ib.ink);
+      if (!fit) return null;
+      const { out, valid } = move(raw, w, h, fit);
+      const second = keep(out), im = inkAndBackground(second);
+      keep(im.ink);
+
+      const ratio = middle(ia.bg) / Math.max(1, middle(im.bg)); // 2枚の明るさをそろえる
+      const gain = blurred(Float32Array.from(ia.bg, (v, i) => v - im.bg[i] * ratio), w, h, 5);
+      const glare = glareMap(ia.bg, w, h);
+      // 1枚目に見えている文字が2枚目にないなら、書き足された所なので、2枚目で上書きしない
+      const inkA = ia.ink.data32F, inkB = im.ink.data32F;
+      const lost = blurred(Float32Array.from(inkA, (v, i) => v > INK && inkB[i] < v * 0.4 ? 1 : 0), w, h, 6);
+      const mixes = new Float32Array(w * h);
+      for (let i = 0; i < mixes.length; i++) {
+        mixes[i] = valid[i] * clip01((glare[i] - 0.2) / 0.4) * clip01((gain[i] - 6) / 14) * clip01(2 - lost[i] * 8);
+      }
+      const filled = Board.flatten(base), other = Board.flatten(second, mixes).data, o = filled.data;
+      const marked = new ImageData(w, h), k = marked.data;
+      let nGlare = 0, nDone = 0;
+      for (let i = 0; i < glare.length; i++) {
+        const mix = mixes[i], q = i * 4, bad = glare[i] > 0.4, done = bad && mix > 0.5;
+        if (bad) nGlare++;
+        if (done) nDone++;
+        const stripe = bad && !done && ((i % w) + Math.floor(i / w)) % 24 < 5;
+        const tint = done ? [0.80, 1, 0.85] : stripe ? [1, 0.65, 0.25] : bad ? [1, 0.90, 0.62] : [1, 1, 1];
+        for (let c = 0; c < 3; c++) {
+          o[q + c] = o[q + c] * (1 - mix) + other[q + c] * mix;
+          k[q + c] = o[q + c] * tint[c];
+        }
+        k[q + 3] = 255;
+      }
+      const n = glare.length;
+      return { filled, marked, glare: nGlare / n, done: nDone / n, left: (nGlare - nDone) / n, error: fit.error, agree: fit.agree };
+    });
+  }
+
+  /** 補正する範囲のうち、反射の帯が占める割合(0〜1)。 */
+  function glareShare(data, corners) {
+    return scope(keep => {
+      const s = Board.outputSize(corners), im = keep(Board.toRgb(data)), flat = keep(Board.rectify(im, corners, s));
+      const bg = keep(Board.backgroundOf(flat, keep(new cv.Mat())));
+      const map = glareMap(new Uint8Array(bg.data), s.width, s.height);
+      let n = 0;
+      for (const v of map) if (v > 0.4) n++;
+      return n / map.length;
+    });
+  }
+
+  return { combine, glareShare };
+})();

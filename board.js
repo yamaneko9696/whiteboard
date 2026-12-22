@@ -35,6 +35,12 @@ const Board = (() => {
     return out;
   }
 
+  /** 白黒にした画像を gray に入れ、その背景の明るさを返す。 */
+  function backgroundOf(rgb, gray) {
+    cv.cvtColor(rgb, gray, cv.COLOR_RGB2GRAY);
+    return background(gray);
+  }
+
   /** 色味(各色と明るさの差)。写真のざらつきを拾わないように少しぼかす。 */
   function tint(s, b, rows, cols) {
     const m = new cv.Mat(rows, cols, cv.CV_32FC3), d = m.data32F;
@@ -51,8 +57,9 @@ const Board = (() => {
     return out;
   }
 
-  /** 写真 / 背景 で明るさのむらを消し、反射の中ほど文字を濃くする。色のある線は、濃くせず色味を残す。 */
-  function flatten(im) {
+  /** 写真 / 背景 で明るさのむらを消し、反射の中ほど文字を濃くする。色のある線は、濃くせず色味を残す。
+   *  mask を渡すと、値が 0 の所は計算を省く。 */
+  function flatten(im, mask) {
     const bg = background(im), bgGray = new cv.Mat(), smooth = new cv.Mat();
     cv.cvtColor(bg, bgGray, cv.COLOR_RGB2GRAY);
     cv.GaussianBlur(im, smooth, auto(), 0.6);
@@ -63,6 +70,7 @@ const Board = (() => {
     const t = tint(s, b, rows, cols);
     const out = new ImageData(cols, rows), o = out.data;
     for (let p = 0; p < g.length; p++) {
+      if (mask && !mask[p]) continue;
       const i = p * 3, glare = clip01((g[p] - 190) / 50); // 0 = 反射なし, 1 = 強い反射
       const power = 1.7 + 2.3 * glare, lift = 0.012 + 0.012 * glare;
       const r0 = clip01(s[i] / Math.max(b[i], 1) + lift);
@@ -114,5 +122,5 @@ const Board = (() => {
     });
   }
 
-  return { outputSize, rectify, flatten, correct, toRgb, sortCorners, isUsable };
+  return { outputSize, rectify, backgroundOf, flatten, correct, toRgb, sortCorners, isUsable };
 })();

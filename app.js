@@ -1,14 +1,19 @@
 'use strict';
-/* 画面。写真を撮る/選ぶ → 四隅を自動で選ぶ(指でも直せる) → 補正 → 保存。写真は端末の外へ送らない。 */
+/* 画面。写真を撮る/選ぶ → 四隅を自動で選ぶ(指でも直せる) → 補正 → 2枚目で反射を補う → 保存。
+   写真は端末の外へ送らない。 */
 (() => {
   const MAX_SIDE = 3000; // スマホのメモリ不足を避けるため、大きすぎる写真は縮める
   const GRAB = 32;       // 点をつかめる距離(画面のpx)。指で触れる大きさ
   const $ = id => document.getElementById(id);
   const view = $('view'), ctx = view.getContext('2d');
   const inputs = [$('camera'), $('album')];
+  // 講義中は席を立てない。反射は横長の帯なので、スマホの高さを変えるとずれやすい
+  const HINT = '座ったまま、スマホの高さを変えて(頭の上や机の近く)もう1枚撮り、「2枚目で補う」を押してください';
 
   let photo = null;     // { canvas, data, name }
-  let result = null;    // { canvas, blob }
+  let result = null;    // { views: [{ name, canvas, blob, text }], suffix }
+  let first = null;     // 2枚目の四隅を直している間だけ、1枚目の { photo, points, result }
+  let shown = 0;        // 表示中の views の番号
   let points = [];      // 写真の座標。4点そろったら 左上, 右上, 右下, 左下
   let dragging = -1, showingResult = false, busy = true;
 
@@ -19,8 +24,11 @@
     $('auto').disabled = busy || !photo;
     $('manual').disabled = busy || !points.length;
     $('run').disabled = busy || points.length !== 4;
-    $('toggle').disabled = busy || !result;
-    $('toggle').textContent = showingResult ? '元の写真' : '補正後';
+    $('run').textContent = first ? '重ねる' : '補正する';
+    $('second').disabled = busy || !result || !!first;
+    $('toggle').disabled = busy || !(result || first);
+    $('toggle').textContent = first ? '1枚目に戻る' : showingResult ? (result.views[shown + 1] || { name: '元の写真' }).name
+      : result ? result.views[0].name : '補正後';
     $('save').disabled = busy || !result;
     draw();
   }
@@ -89,18 +97,64 @@
   async function correct() {
     const c = Board.sortCorners(points);
     if (!Board.isUsable(c)) { say(guide()); return; }
-    const out = Board.correct(photo.data, c), canvas = canvasOf(out.width, out.height);
-    canvas.getContext('2d').putImageData(out, 0, 0);
-    // 共有画面はボタンを押した直後しか開けないので、保存用のデータを先に作っておく
+    if (first) { await combine(c); return; }
+    const out = Board.correct(photo.data, c), glare = Fill.glareShare(photo.data, c);
+    show([await viewOf('補正後', out, glare < 0.005 ? '補正しました。目立つ反射はありません'
+      : `補正しました。反射が約${percent(glare)}あります。${HINT}`)], '補正');
+  }
+
+  const percent = v => (v * 100).toFixed(v < 0.1 ? 1 : 0) + '%';
+
+  /** 共有画面はボタンを押した直後しか開けないので、保存用のデータを先に作っておく。 */
+  async function viewOf(name, image, text) {
+    const canvas = canvasOf(image.width, image.height);
+    canvas.getContext('2d').putImageData(image, 0, 0);
     const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
     if (!blob) throw new Error('画像を作れませんでした');
-    result = { canvas, blob };
+    return { name, canvas, blob, text };
+  }
+
+  function show(views, suffix) {
+    result = { views, suffix };
+    shown = 0;
     showingResult = true;
-    say(`補正後(${out.width}×${out.height})。反射で完全に消えた文字は戻りません`);
+    say(views[0].text);
+  }
+
+  /** 2枚目を読み込み、四隅を探して1枚目に重ねる。合わなければ、2枚目の四隅を手で直してもらう。 */
+  async function addSecond(file) {
+    const keep = { photo, points, result };
+    await load(file); // 開けない写真なら、ここで止まって1枚目のまま残る
+    first = keep;
+    detect();
+    if (points.length === 4) await combine(points);
+  }
+
+  async function combine(corners) {
+    const r = Fill.combine(first.photo.data, Board.sortCorners(first.points), photo.data, corners);
+    if (!r) {
+      showingResult = false;
+      say('2枚の位置が合いません。1枚目と同じ範囲になるように四隅を直して「重ねる」を押すか、撮り直してください');
+      return;
+    }
+    const text = r.glare < 0.005 ? '1枚目に目立つ反射はありません'
+      : `反射${percent(r.glare)}のうち、${percent(r.done / r.glare)}を補えました。緑=補えた所、オレンジの斜線=残り${percent(r.left)}`;
+    const views = [await viewOf('色分け', r.marked, text), await viewOf('色なし', r.filled, '色分けなしの画像です。残った反射の場所は「色分け」で確かめられます')];
+    ({ photo, points } = first);
+    first = null;
+    show(views, '補完');
+  }
+
+  function backToFirst() {
+    ({ photo, points, result } = first);
+    first = null;
+    shown = 0;
+    showingResult = true;
+    say(result.views[0].text);
   }
 
   async function save() {
-    const name = photo.name + '_補正.png', file = new File([result.blob], name, { type: 'image/png' });
+    const { blob } = result.views[shown], name = `${photo.name}_${result.suffix}.png`, file = new File([blob], name, { type: 'image/png' });
     const touch = matchMedia('(pointer: coarse)').matches;
     if (touch && navigator.canShare && navigator.canShare({ files: [file] })) {
       try {
@@ -111,7 +165,7 @@
       }
       return;
     }
-    const a = document.createElement('a'), url = URL.createObjectURL(result.blob);
+    const a = document.createElement('a'), url = URL.createObjectURL(blob);
     a.href = url;
     a.download = name;
     a.click();
@@ -135,11 +189,11 @@
     }
     ctx.setTransform(d, 0, 0, d, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    const shown = showingResult ? result.canvas : photo && photo.canvas;
-    if (!shown) return;
-    const l = layout(shown);
+    const image = showingResult ? result.views[shown].canvas : photo && photo.canvas;
+    if (!image) return;
+    const l = layout(image);
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(shown, l.x, l.y, shown.width * l.s, shown.height * l.s);
+    ctx.drawImage(image, l.x, l.y, image.width * l.s, image.height * l.s);
     if (showingResult) return;
     const scr = points.map(p => ({ x: l.x + p.x * l.s, y: l.y + p.y * l.s }));
     outline(scr);
@@ -235,13 +289,28 @@
     input.addEventListener('change', () => {
       const file = input.files[0];
       input.value = ''; // 同じ写真をもう一度選べるように
-      if (file) work('写真を読み込み、四隅を探しています…', async () => { await load(file); detect(); });
+      if (file) work('写真を読み込み、四隅を探しています…', async () => { await load(file); first = null; detect(); });
     });
   }
+  $('second').addEventListener('change', () => {
+    const input = $('second'), file = input.files[0];
+    input.value = '';
+    if (file) work('2枚目を読み込み、1枚目に重ねています…(数秒かかります)', () => addSecond(file));
+  });
   $('auto').addEventListener('click', () => work('四隅を探しています…', detect));
   $('manual').addEventListener('click', () => { setPoints([]); showingResult = false; say(guide()); refresh(); });
-  $('run').addEventListener('click', () => work('補正中…', correct));
-  $('toggle').addEventListener('click', () => { showingResult = !showingResult; say(showingResult ? '補正後の画像です' : guide()); refresh(); });
+  $('run').addEventListener('click', () => work(first ? '重ねています…(数秒かかります)' : '補正中…', correct));
+  $('toggle').addEventListener('click', () => {
+    if (first) {
+      backToFirst();
+    } else {
+      if (!showingResult) { showingResult = true; shown = 0; }
+      else if (shown + 1 < result.views.length) shown++;
+      else { showingResult = false; shown = 0; }
+      say(showingResult ? result.views[shown].text : guide());
+    }
+    refresh();
+  });
   $('save').addEventListener('click', save);
   new ResizeObserver(draw).observe(view);
 
