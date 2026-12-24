@@ -3,6 +3,7 @@
    写真は端末の外へ送らない。 */
 (() => {
   const MAX_SIDE = 3000; // スマホのメモリ不足を避けるため、大きすぎる写真は縮める
+  const BEYOND = 0.12;   // 点を写真の外へ出せる量(横幅に対する割合)。白板の角が写っていない写真のため
   const GRAB = 32;       // 点をつかめる距離(画面のpx)。指で触れる大きさ
   const $ = id => document.getElementById(id);
   const view = $('view'), ctx = view.getContext('2d');
@@ -14,7 +15,8 @@
   let result = null;    // { views: [{ name, canvas, blob, text }], suffix }
   let first = null;     // 2枚目の四隅を直している間だけ、1枚目の { photo, points, result }
   let shown = 0;        // 表示中の views の番号
-  let points = [];      // 写真の座標。4点そろったら 左上, 右上, 右下, 左下
+  let points = [];      // 写真の座標。4点そろったら 左上, 右上, 右下, 左下。写真の外に出ることもある
+  let room = null;      // 写真の外に出た点も見えるように、まわりに空けた幅(写真のpx)
   let dragging = -1, showingResult = false, busy = true;
 
   const say = text => { $('status').textContent = text; };
@@ -99,9 +101,11 @@
     if (!Board.isUsable(c)) { say(guide()); return; }
     if (first) { await combine(c); return; }
     const out = Board.correct(photo.data, c), glare = Fill.glareShare(photo.data, c);
-    show([await viewOf('補正後', out, glare < 0.005 ? '補正しました。目立つ反射はありません'
-      : `補正しました。反射が約${percent(glare)}あります。${HINT}`)], '補正');
+    show([await viewOf('補正後', out, (glare < 0.005 ? '補正しました。目立つ反射はありません'
+      : `補正しました。反射が約${percent(glare)}あります。${HINT}`) + (c.some(beyond) ? '。灰色は、写真に写っていない所です' : ''))], '補正');
   }
+
+  const beyond = p => p.x < -1 || p.y < -1 || p.x > photo.canvas.width || p.y > photo.canvas.height;
 
   const percent = v => (v * 100).toFixed(v < 0.1 ? 1 : 0) + '%';
 
@@ -121,24 +125,26 @@
     say(views[0].text);
   }
 
-  /** 2枚目を読み込み、四隅を探して1枚目に重ねる。合わなければ、2枚目の四隅を手で直してもらう。 */
+  /** 2枚目を読み込み、四隅を探して1枚目に重ねる。四隅が見つからなくても、書かれた文字から位置を探す。
+   *  それでも合わなければ、2枚目の四隅を手で直してもらう。 */
   async function addSecond(file) {
     const keep = { photo, points, result };
     await load(file); // 開けない写真なら、ここで止まって1枚目のまま残る
     first = keep;
     detect();
-    if (points.length === 4) await combine(points);
+    await combine(points.length === 4 ? points : null);
   }
 
   async function combine(corners) {
     const r = Fill.combine(first.photo.data, Board.sortCorners(first.points), photo.data, corners);
     if (!r) {
       showingResult = false;
-      say('2枚の位置が合いません。1枚目と同じ範囲になるように四隅を直して「重ねる」を押すか、撮り直してください');
+      say(`2枚の位置が合いません。1枚目と同じ範囲になるように四隅を${points.length ? '直して' : 'タップして'}「重ねる」を押すか、撮り直してください`);
       return;
     }
-    const text = r.glare < 0.005 ? '1枚目に目立つ反射はありません'
-      : `反射${percent(r.glare)}のうち、${percent(r.done / r.glare)}を補えました。緑=補えた所、オレンジの斜線=残り${percent(r.left)}`;
+    const text = (r.glare < 0.005 ? '1枚目に目立つ反射はありません'
+      : `反射${percent(r.glare)}のうち、${percent(r.done / r.glare)}を補えました。緑=補えた所、オレンジの斜線=残り${percent(r.left)}`)
+      + (r.missing > 0.001 ? '、灰色=2枚とも写っていない所' : '');
     const views = [await viewOf('色分け', r.marked, text), await viewOf('色なし', r.filled, '色分けなしの画像です。残った反射の場所は「色分け」で確かめられます')];
     ({ photo, points } = first);
     first = null;
@@ -177,8 +183,15 @@
 
   function layout(canvas) {
     const w = view.clientWidth, h = view.clientHeight, pad = showingResult ? 0 : 12;
-    const s = Math.min((w - pad * 2) / canvas.width, (h - pad * 2) / canvas.height);
-    return { s, x: (w - canvas.width * s) / 2, y: (h - canvas.height * s) / 2 };
+    if (dragging < 0 || !room) room = roomFor(canvas); // 動かしている間に広さが変わると、点が指からずれる
+    const r = showingResult ? { l: 0, t: 0, r: 0, b: 0 } : room, cw = canvas.width + r.l + r.r, ch = canvas.height + r.t + r.b;
+    const s = Math.min((w - pad * 2) / cw, (h - pad * 2) / ch);
+    return { s, x: (w - cw * s) / 2 + r.l * s, y: (h - ch * s) / 2 + r.t * s };
+  }
+
+  function roomFor({ width, height }) {
+    const most = v => Math.max(0, ...points.map(v));
+    return { l: most(p => -p.x), t: most(p => -p.y), r: most(p => p.x - width), b: most(p => p.y - height) };
   }
 
   function draw() {
@@ -243,10 +256,10 @@
     return { x: (e.clientX - b.left - l.x) / l.s, y: (e.clientY - b.top - l.y) / l.s, s: l.s };
   }
 
-  const clamp = p => ({
-    x: Math.max(0, Math.min(photo.canvas.width - 1, p.x)),
-    y: Math.max(0, Math.min(photo.canvas.height - 1, p.y)),
-  });
+  function clamp(p) {
+    const { width, height } = photo.canvas, m = BEYOND * width;
+    return { x: Math.max(-m, Math.min(width - 1 + m, p.x)), y: Math.max(-m, Math.min(height - 1 + m, p.y)) };
+  }
 
   view.addEventListener('pointerdown', e => {
     if (busy || !photo || showingResult || dragging >= 0 || e.button !== 0) return;
