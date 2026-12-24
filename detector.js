@@ -10,6 +10,9 @@ const Detector = (() => {
   const REFINE = 10;           // 選んだ辺を、前後どれだけ動かして合わせ直すか
   const ENDING = 0.5;          // 上と下の辺の外側が、板でない(暗い)ときの点数
   const PAST_END = 1;          // 壁まで含めたときに引く点数
+  // 探し方。slope: 上下の辺の傾きの上限, width: 板の幅の下限, support: 辺の線が見えている割合の下限, borders: 写真の端を使ってよい辺の数
+  const USUAL = { slope: 0.6, width: 0.4, support: 0.35, borders: 2, keep: KEEP, inward: 0.05 };
+  const STEEP = { slope: 1.2, width: 0.22, support: 0.7, borders: 0, keep: 40, inward: 0.1 };
   const TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3;
 
   /** @return {左上, 右上, 右下, 左下} の配列。見つからなければ null */
@@ -23,7 +26,11 @@ const Detector = (() => {
       cv.GaussianBlur(small, small, new cv.Size(0, 0), 0.8);
       cv.Canny(small, edges, 30, 90);
       cv.HoughLinesP(edges, found, 1, Math.PI / 360, 50, 70, 12);
-      const c = search(new Uint8Array(small.data), small.cols, small.rows, new Int32Array(found.data32S));
+      const pixels = new Uint8Array(small.data), lines = new Int32Array(found.data32S);
+      const usual = search(pixels, small.cols, small.rows, lines, USUAL);
+      // 辺が2つも写真の端になったなら、選びそこねたのかもしれない。強く斜めから撮った板として、探し直してみる
+      const steep = !usual || usual.borders >= 2 ? search(pixels, small.cols, small.rows, lines, STEEP) : null;
+      const c = (steep || usual || { corners: null }).corners;
       return c && c.map(p => ({ x: p.x / s, y: p.y / s })); // 写真の外に出ることもある
     } finally {
       for (const m of [rgba, gray, small, edges, found]) m.delete();
@@ -31,7 +38,7 @@ const Detector = (() => {
   }
 
   // 直線は、横向きなら y = a*x + b、縦向きなら x = a*y + b
-  function search(gray, w, h, segments) {
+  function search(gray, w, h, segments, how) {
     const at = (x, y) => gray[Math.max(0, Math.min(h - 1, y)) * w + Math.max(0, Math.min(w - 1, x))];
 
     /** この点のすぐ近くに、内側が明るく外側が暗い境目があるか。 */
@@ -66,7 +73,7 @@ const Detector = (() => {
       const flat = side === TOP || side === BOTTOM, n = flat ? w : h, all = [];
       for (let i = 0; i < segments.length; i += 4) {
         const [x0, y0, x1, y1] = segments.subarray(i, i + 4), dx = x1 - x0, dy = y1 - y0;
-        if (flat ? Math.abs(dy) > 0.6 * Math.abs(dx) : Math.abs(dx) > 0.5 * Math.abs(dy)) continue;
+        if (flat ? Math.abs(dy) > how.slope * Math.abs(dx) : Math.abs(dx) > 0.5 * Math.abs(dy)) continue;
         const a = flat ? dy / dx : dx / dy, b = flat ? y0 - a * x0 : x0 - a * y0;
         let score = 0;
         for (let k = 0; k < n; k += 6) if (flat ? edge(k, a * k + b, side) : edge(a * k + b, k, side)) score++;
@@ -76,7 +83,7 @@ const Detector = (() => {
       const keep = [];
       for (const l of all) {
         if (!keep.some(k => Math.abs(l.b - k.b) < 4 && Math.abs(l.a * n + l.b - k.a * n - k.b) < 4)) keep.push(l);
-        if (keep.length === KEEP) break;
+        if (keep.length === how.keep) break;
       }
       keep.push({ a: 0, b: side === TOP || side === LEFT ? 0 : (flat ? h : w) - 1, score: 0, border: true });
       return keep;
@@ -128,14 +135,14 @@ const Detector = (() => {
         const tl = cross(t, l), bl = cross(b, l);
         if (outside(tl) || outside(bl) || bl.y - tl.y < 0.25 * h) continue;
         const sl = support(tl, bl, LEFT, l);
-        if (sl < 0.35) continue;
+        if (sl < how.support) continue;
         for (const r of sides[RIGHT]) {
-          if (t.border + r.border + b.border + l.border > 2) continue; // 写真の端ばかりでは、白板を見つけたことにならない
+          if (t.border + r.border + b.border + l.border > how.borders) continue; // 写真の端ばかりでは、白板を見つけたことにならない
           const tr = cross(t, r), br = cross(b, r);
           if (outside(tr) || outside(br) || br.y - tr.y < 0.2 * h) continue;
-          if (tr.x - tl.x < 0.4 * w || br.x - bl.x < 0.4 * w) continue;
+          if (tr.x - tl.x < how.width * w || br.x - bl.x < how.width * w) continue;
           const st = support(tl, tr, TOP, t), sb = support(bl, br, BOTTOM, b), sr = support(tr, br, RIGHT, r);
-          if (Math.min(st, sb, sr) < 0.35) continue;
+          if (Math.min(st, sb, sr) < how.support) continue;
           const score = st + sb + sl + sr + AREA_WEIGHT * area(tl, tr, br, bl) / (w * h)
             + ENDING * (b.ending(bl.x, br.x) + Math.min(0.5, t.ending(tl.x, tr.x))) - past;
           if (score > bestScore) { bestScore = score; best = [t, r, b, l]; }
@@ -190,7 +197,7 @@ const Detector = (() => {
 
     /** 枠の外側の線を選んでいたら、すぐ内側にある平行な線(枠と板の境目)へ寄せる。 */
     for (let side = 0; side < 4; side++) {
-      const limit = 0.05 * w, from = corners(best), j = (side + 1) % 4;
+      const limit = how.inward * w, from = corners(best), j = (side + 1) % 4;
       let moved = 0, chosen = best[side];
       for (const l of sides[side]) {
         if (l.border) continue;
@@ -205,7 +212,7 @@ const Detector = (() => {
       best[side] = chosen;
     }
     for (let k = 0; k < 2; k++) best = best.map((l, side) => refine(l, side));
-    return corners(best);
+    return { corners: corners(best), borders: best.filter(l => l.border).length };
   }
 
   const corners = q => [cross(q[TOP], q[LEFT]), cross(q[TOP], q[RIGHT]), cross(q[BOTTOM], q[RIGHT]), cross(q[BOTTOM], q[LEFT])];

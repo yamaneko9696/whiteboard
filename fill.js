@@ -70,7 +70,7 @@ const Fill = (() => {
         if (maxVal > 0.6 && px > 0 && py > 0 && px < score.cols - 1 && py < score.rows - 1) {
           const s = score.data32F, i = py * score.cols + px;
           pairs.push({
-            x: cx, y: cy,
+            x: cx, y: cy, score: maxVal,
             u: x0 + px + peak(s[i - 1], s[i], s[i + 1]) + hw,
             v: y0 + py + peak(s[i - score.cols], s[i], s[i + score.cols]) + hh,
           });
@@ -97,6 +97,8 @@ const Fill = (() => {
     const d = m[6] * x + m[7] * y + m[8];
     return [(m[0] * x + m[1] * y + m[2]) / d, (m[3] * x + m[4] * y + m[5]) / d];
   }
+
+  const gap = (m, p) => { const [u, v] = apply(m, p.x, p.y); return Math.hypot(u - p.u, v - p.v); };
 
   const features = (x, y) => [1, x, y, x * x, x * y, y * y, x * x * x, x * x * y];
 
@@ -133,29 +135,44 @@ const Fill = (() => {
       const a = keep(new cv.Mat()), b = keep(new cv.Mat()), s = size(w / 4, Math.round(h / 4));
       cv.resize(base, a, s, 0, 0, cv.INTER_AREA);
       cv.resize(second, b, s, 0, 0, cv.INTER_AREA);
-      const pairs = matchBlocks(a, b, { hw: 30, hh: 18, stepX: 24, stepY: 18, reach: 50 });
-      return homography(pairs.map(p => ({ x: p.x * 4, y: p.y * 4, u: p.u * 4, v: p.v * 4 })), 12);
+      const pairs = matchBlocks(a, b, { hw: 30, hh: 18, stepX: 24, stepY: 18, reach: 50 })
+        .map(p => ({ x: p.x * 4, y: p.y * 4, u: p.u * 4, v: p.v * 4 }));
+      const one = homography(pairs, 12);
+      if (!one) return [];
+      // 横へ大きく動いて撮ると、上下の板は別々に大きくずれる。1つ目に合わなかった区画から、もう1枚の板の動きを探す
+      const rest = pairs.filter(p => gap(one, p) > 12), two = homography(rest, 12);
+      return two && rest.filter(p => gap(two, p) < 12).length >= 20 ? [one, two] : [one];
     });
-    if (!coarse) return null;
+    if (!coarse.length) return null;
 
     return scope(keep => {
-      const m0 = keep(cv.matFromArray(3, 3, cv.CV_64F, coarse)), moved = keep(new cv.Mat());
-      cv.warpPerspective(second, moved, m0, size(w, h), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP);
       const k = Math.max(1, Math.sqrt(h / 560)); // 縦に長い画像でも、区画の数が増えすぎないように
-      const found = matchBlocks(base, moved, { hw: 50, hh: 28, stepX: Math.round(50 * k), stepY: Math.round(35 * k), reach: 24 });
-      const pairs = found.map(p => { const [u, v] = apply(coarse, p.u, p.v); return { ...p, u, v }; });
+      const best = new Map(); // 区画ごとに、いちばんよく似ていた対応
+      let blocks;
+      for (const guess of coarse) {
+        const m0 = keep(cv.matFromArray(3, 3, cv.CV_64F, guess)), moved = keep(new cv.Mat());
+        cv.warpPerspective(second, moved, m0, size(w, h), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP);
+        const found = matchBlocks(base, moved, { hw: 50, hh: 28, stepX: Math.round(50 * k), stepY: Math.round(35 * k), reach: 24 });
+        blocks = found.blocks;
+        for (const p of found) {
+          const key = p.y * w + p.x, [u, v] = apply(guess, p.u, p.v);
+          if (!best.has(key) || best.get(key).score < p.score) best.set(key, { ...p, u, v });
+        }
+      }
+      const pairs = [...best.values()];
       const whole = fitPanel(pairs, w, h);
       if (!whole) return null;
-      const cut = findCut(pairs, base, whole);
+      const others = coarse.length > 1 && fitPanel(pairs.filter(p => whole.miss(p) > 5), w, h);
+      const cut = others && findStep(pairs, base, whole, others) || findCut(pairs, base, whole);
       const above = cut && fitPanel(pairs.filter(p => p.y < cut.at(p.x)), w, h);
       const below = cut && fitPanel(pairs.filter(p => p.y >= cut.at(p.x)), w, h);
       const panels = above && below ? [above, below] : [whole];
       const matched = pairs.map(p => ({ x: p.x, y: p.y, miss: panels[above && below && p.y >= cut.at(p.x) ? 1 : 0].miss(p) })).filter(p => p.miss < 10);
-      const miss = matched.map(p => p.miss), tested = found.blocks.length;
+      const miss = matched.map(p => p.miss), tested = blocks.length;
       if (miss.length < 12 || miss.length < tested * MIN_AGREE) return null;
       const error = median(miss);
       return error > MAX_ERROR ? null : { panels, cut: above && below ? cut : null, error, agree: miss.length / tested,
-        blocks: found.blocks, matched: matched.filter(p => p.miss < 4) };
+        blocks, matched: matched.filter(p => p.miss < 4) };
     });
   }
 
@@ -206,19 +223,38 @@ const Fill = (() => {
       }
       return side.reduce((s, _, i) => s + Math.min(9, miss(i) ** 2), 0);
     };
-    const line = (y, a) => x => y + a * (x - w / 2), tries = [];
+    const tries = [];
     for (let y = 0.15 * h; y <= 0.85 * h; y += 24) for (const a of [-0.05, -0.025, 0, 0.025, 0.05]) {
-      const at = line(y, a), up = use.filter(p => p.y < at(p.x)), down = use.filter(p => p.y >= at(p.x));
+      const at = line(y, a, w), up = use.filter(p => p.y < at(p.x)), down = use.filter(p => p.y >= at(p.x));
       if (up.length >= 25 && down.length >= 25) tries.push({ y, a, cost: cost(up) + cost(down) });
     }
     const one = cost(use), best = Math.min(...tries.map(t => t.cost));
     if (!(best < 0.7 * one)) return null; // 分けてもあまり良くならないなら、板は1枚とみなす
-    // 文字のない所では境目を決められない。同じくらい良い範囲の中で、端から端まで続く線を境目とする
-    const near = tries.filter(t => t.cost < best + 0.15 * (one - best)), d = ink.data32F;
+    return snap(ink, tries.filter(t => t.cost < best + 0.15 * (one - best)));
+  }
+
+  const line = (y, a, w) => x => y + a * (x - w / 2);
+
+  /** 2つの動き(p, q)がもうわかっているとき、どこから上が一方で、下がもう一方かを探す。はっきり分かれなければ null。 */
+  function findStep(pairs, ink, p, q) {
+    const w = ink.cols, h = ink.rows, cost = pairs.map(r => [p, q].map(f => Math.min(9, f.miss(r) ** 2))), tries = [];
+    for (let y = 0.1 * h; y <= 0.9 * h; y += 12) for (const a of [-0.05, -0.025, 0, 0.025, 0.05]) {
+      const at = line(y, a, w);
+      let pq = 0, qp = 0;
+      pairs.forEach((r, i) => { const up = r.y < at(r.x) ? 0 : 1; pq += cost[i][up]; qp += cost[i][1 - up]; });
+      tries.push({ y, a, cost: Math.min(pq, qp) });
+    }
+    const one = Math.min(...[0, 1].map(t => cost.reduce((s, c) => s + c[t], 0))), best = Math.min(...tries.map(t => t.cost));
+    return best < 0.7 * one ? snap(ink, tries.filter(t => t.cost < best + 0.05 * (one - best))) : null;
+  }
+
+  /** 文字のない所では境目を決められない。同じくらい良い範囲(near)の中で、端から端まで続く線を境目とする。 */
+  function snap(ink, near) {
+    const w = ink.cols, h = ink.rows, d = ink.data32F;
     const y0 = Math.min(...near.map(t => t.y)) - 24, y1 = Math.max(...near.map(t => t.y)) + 24;
     let top = -1, cut = null;
     for (let y = y0; y <= y1; y += 2) for (let a = -0.05; a <= 0.0501; a += 0.0025) {
-      const at = line(y, a);
+      const at = line(y, a, w);
       let sum = 0;
       for (let x = 10; x < w; x += 20) sum += Math.min(0.1, d[Math.max(0, Math.min(h - 1, Math.round(at(x)))) * w + x] || 0);
       if (sum > top) { top = sum; cut = { y, a, at }; }
@@ -248,8 +284,18 @@ const Fill = (() => {
       }
       const out = new cv.Mat();
       cv.remap(photo, out, mx, my, cv.INTER_CUBIC, cv.BORDER_REPLICATE);
-      return { out, valid };
+      return { out, valid, fine: detail((x, y) => [a[y * w + x], b[y * w + x]], w, h) };
     });
+  }
+
+  /** 画像の 1px が、元の写真の何px 分にあたるか(40px のます目ごと)。小さいほど、小さく写ったものを引き伸ばしている。 */
+  function detail(at, w, h) {
+    const cell = 40, cols = Math.ceil(w / cell), map = [];
+    for (let y = 0; y < h; y += cell) for (let x = 0; x < w; x += cell) {
+      const x0 = Math.min(x, w - 9), y0 = Math.min(y, h - 9), [u, v] = at(x0, y0), [ux, vx] = at(x0 + 8, y0), [uy, vy] = at(x0, y0 + 8);
+      map.push(Math.min(Math.hypot(ux - u, vx - v), Math.hypot(uy - u, vy - v)) / 8);
+    }
+    return (x, y) => map[Math.floor(y / cell) * cols + Math.floor(x / cell)];
   }
 
   function blurred(values, w, h, sigma) {
@@ -355,7 +401,7 @@ const Fill = (() => {
       keep(ia.ink); keep(ib.ink);
       const fit = align(ia.ink, ib.ink);
       if (!fit) return null;
-      const { out, valid } = move(b, Board.toPhoto(secondCorners, s), w, h, fit);
+      const { out, valid, fine } = move(b, Board.toPhoto(secondCorners, s), w, h, fit);
       const second = keep(out), im = inkAndBackground(second);
       keep(im.ink);
 
@@ -371,9 +417,12 @@ const Fill = (() => {
       // 反射の中のざらつきは文字ではないので、反射が強いほど、濃いものだけを文字とみなす
       const inkA = ia.ink.data32F, inkB = im.ink.data32F;
       const lost = blurred(Float32Array.from(inkA, (v, i) => v > INK + 0.05 * glare[i] && inkB[i] < v * 0.4 ? 1 : 0), w, h, 6);
+      const toA = Board.toPhoto(baseCorners, s), fineA = detail((x, y) => apply(toA, x, y), w, h);
       const mixes = new Float32Array(w * h);
       for (let i = 0; i < mixes.length; i++) {
-        const shine = clip01((glare[i] - 0.2) / 0.4) * clip01((gain[i] - 6) / 14) * clip01(2 - lost[i] * 8);
+        // 2枚目に小さくしか写っていない所(斜めから撮った板の遠い側)は、ぼやけた文字になるので使わない
+        const x = i % w, y = Math.floor(i / w), small = fine(x, y) < 0.3 && fine(x, y) < 0.6 * fineA(x, y);
+        const shine = small ? 0 : clip01((glare[i] - 0.2) / 0.4) * clip01((gain[i] - 6) / 14) * clip01(2 - lost[i] * 8);
         valid[i] = valid[i] && trust(i % w, Math.floor(i / w)) > 0.5 ? 1 : 0;
         mixes[i] = valid[i] * Math.max(shine, seenA[i] ? clip01(outside[i] * 2) : 1);
       }
