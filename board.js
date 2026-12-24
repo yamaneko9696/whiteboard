@@ -1,6 +1,8 @@
 'use strict';
 /* 画像処理。Java版 BoardProcessor.java を移したもの。色の順番だけ違う(Java は BGR、こちらは RGB)。 */
 const Board = (() => {
+  const USUAL_F = 1.3;       // 焦点距離のふつうの値(写真の長い辺を 1 とする)。iPhone の 1〜2.5倍の間
+  const PULL = 3e-5;         // ふつうの値へ寄せる強さ
   const EMPTY = 205;         // 写真に写っていない所を塗る灰色
   const OUTPUT_WIDTH = 2000; // 文字を消すカーネル(13px)などの値が、この幅を前提にしている
 
@@ -9,11 +11,34 @@ const Board = (() => {
   const luma = (r, g, b) => 0.299 * r + 0.587 * g + 0.114 * b;
   const auto = () => new cv.Size(0, 0);
 
-  /** 四隅(左上, 右上, 右下, 左下)の辺の長さから、出力の大きさを見積もる。実寸比ではなく目安。 */
-  function outputSize(c) {
-    const w = Math.max(dist(c[0], c[1]), dist(c[3], c[2]));
-    const h = Math.max(dist(c[0], c[3]), dist(c[1], c[2]));
-    return { width: OUTPUT_WIDTH, height: Math.max(100, Math.min(4000, Math.round(OUTPUT_WIDTH * h / w))) };
+  /**
+   * 白板の本当の縦横比(横 / 縦)。写真の辺の長さの比だと、斜めから撮った板は幅がつぶれてしまう。
+   * 向かい合う辺の縮み方から、カメラの焦点距離と板の傾きを求めて計算する(Zhang & He, 2007)。
+   * レンズの中心が写真の中心にあることが前提なので、大きく切り抜いた写真では少しずれる。
+   */
+  function aspect(c, width, height) {
+    const sides = Math.max(dist(c[0], c[1]), dist(c[3], c[2])) / Math.max(dist(c[0], c[3]), dist(c[1], c[2]));
+    const s = Math.max(width, height), v = c.map(p => [(p.x - width / 2) / s, (p.y - height / 2) / s, 1]);
+    const [lt, rt, rb, lb] = v; // 写真の中心を原点、長い辺を 1 とした座標
+    const across = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const diagonal = across(lt, rb);
+    const kx = dot(diagonal, lb) / dot(across(rt, rb), lb), ky = dot(diagonal, rt) / dot(across(lb, rb), rt);
+    const nx = rt.map((q, i) => kx * q - lt[i]), ny = lb.map((q, i) => ky * q - lt[i]); // 板の横と縦の向き
+    // 2つの向きが直角になるように、焦点距離 f を決める。ただし、板が横だけ、縦だけに傾いた写真では、
+    // 角の少しのずれで f が大きく変わる。そこで、よくある f に少し寄せておく(手がかりが強いほど、寄せ方は弱くなる)
+    const a = nx[0] * ny[0] + nx[1] * ny[1], b = nx[2] * ny[2], usual = 1 / (USUAL_F * USUAL_F);
+    const g = (usual * PULL - a * b) / (PULL + a * a); // 1 / f^2
+    const f = Math.max(0.5, Math.min(4, g > 0 ? 1 / Math.sqrt(g) : 4));
+    const length = n => Math.hypot(n[0] / f, n[1] / f, n[2]);
+    const ratio = length(nx) / length(ny);
+    if (!Number.isFinite(ratio)) return sides;
+    return Math.max(sides / 3, Math.min(sides * 3, ratio)); // 点の選びまちがいで、極端な形にならないように
+  }
+
+  /** 正面向きにした画像の大きさ。四隅は 左上, 右上, 右下, 左下、width と height は写真の大きさ。 */
+  function outputSize(c, width, height) {
+    return { width: OUTPUT_WIDTH, height: Math.max(100, Math.min(4000, Math.round(OUTPUT_WIDTH / aspect(c, width, height)))) };
   }
 
   /** 射影変換で正面向きにする。四隅が写真の外にあるときは、写真の端の色で埋めておく(inside で見分ける)。 */
@@ -137,7 +162,7 @@ const Board = (() => {
 
   /** ImageData と四隅から、補正後の ImageData を作る。 */
   function correct(imageData, corners) {
-    const size = outputSize(corners), im = toRgb(imageData), flat = rectify(im, corners, size);
+    const size = outputSize(corners, imageData.width, imageData.height), im = toRgb(imageData), flat = rectify(im, corners, size);
     im.delete();
     try {
       return blank(flatten(flat), inside(imageData.width, imageData.height, corners, size));
@@ -176,5 +201,5 @@ const Board = (() => {
     });
   }
 
-  return { outputSize, rectify, toPhoto, inside, blank, backgroundOf, flatten, flattenWhere, correct, toRgb, sortCorners, isUsable };
+  return { aspect, outputSize, rectify, toPhoto, inside, blank, backgroundOf, flatten, flattenWhere, correct, toRgb, sortCorners, isUsable };
 })();

@@ -345,7 +345,7 @@ const Fill = (() => {
   }
 
   function overlay(baseData, baseCorners, secondData, secondCorners) {
-    const s = Board.outputSize(baseCorners), w = s.width, h = s.height;
+    const s = Board.outputSize(baseCorners, baseData.width, baseData.height), w = s.width, h = s.height;
     return scope(keep => {
       const a = keep(Board.toRgb(baseData)), b = keep(Board.toRgb(secondData));
       const base = keep(Board.rectify(a, baseCorners, s)), raw = keep(Board.rectify(b, secondCorners, s));
@@ -403,7 +403,7 @@ const Fill = (() => {
   /** 補正する範囲のうち、反射の帯が占める割合(0〜1)。 */
   function glareShare(data, corners) {
     return scope(keep => {
-      const s = Board.outputSize(corners), im = keep(Board.toRgb(data)), flat = keep(Board.rectify(im, corners, s));
+      const s = Board.outputSize(corners, data.width, data.height), im = keep(Board.toRgb(data)), flat = keep(Board.rectify(im, corners, s));
       const bg = keep(Board.backgroundOf(flat, keep(new cv.Mat())));
       const map = glareMap(new Uint8Array(bg.data), s.width, s.height), seen = Board.inside(data.width, data.height, corners, s);
       let n = 0;
