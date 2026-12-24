@@ -142,10 +142,12 @@
       say(`2枚の位置が合いません。1枚目と同じ範囲になるように四隅を${points.length ? '直して' : 'タップして'}「重ねる」を押すか、撮り直してください`);
       return;
     }
-    const text = (r.glare < 0.005 ? '1枚目に目立つ反射はありません'
-      : `反射${percent(r.glare)}のうち、${percent(r.done / r.glare)}を補えました。緑=補えた所、オレンジの斜線=残り${percent(r.left)}`)
-      + (r.missing > 0.001 ? '、灰色=2枚とも写っていない所' : '');
-    const views = [await viewOf('色分け', r.marked, text), await viewOf('色なし', r.filled, '色分けなしの画像です。残った反射の場所は「色分け」で確かめられます')];
+    // 保存するのはふつう完成版なので、色のない画像を先に見せる。残った反射は、文と「色分け」で知らせる
+    const gray = r.missing > 0.001 ? '灰色=2枚とも写っていない所' : '';
+    const plain = r.glare < 0.005 ? '1枚目に目立つ反射はありません'
+      : `反射${percent(r.glare)}のうち、${percent(r.done / r.glare)}を補えました(残り${percent(r.left)})。場所は「色分け」で確かめられます`;
+    const views = [await viewOf('色なし', r.filled, plain + (gray && `。${gray}`)),
+      await viewOf('色分け', r.marked, `確認用の画像です。緑=補えた所、オレンジの斜線=残った反射${gray && `、${gray}`}`)];
     ({ photo, points } = first);
     first = null;
     show(views, '補完');
