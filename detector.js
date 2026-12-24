@@ -12,7 +12,7 @@ const Detector = (() => {
   const PAST_END = 1;          // 壁まで含めたときに引く点数
   // 探し方。slope: 上下の辺の傾きの上限, width: 板の幅の下限, support: 辺の線が見えている割合の下限, borders: 写真の端を使ってよい辺の数
   const USUAL = { slope: 0.6, width: 0.4, support: 0.35, borders: 2, keep: KEEP, inward: 0.05 };
-  const STEEP = { slope: 1.2, width: 0.22, support: 0.7, borders: 0, keep: 40, inward: 0.1 };
+  const STEEP = { slope: 1.2, width: 0.22, support: 0.6, borders: 0, keep: 40, inward: 0.1 };
   const TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3;
 
   /** @return {左上, 右上, 右下, 左下} の配列。見つからなければ null */

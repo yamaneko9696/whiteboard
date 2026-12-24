@@ -145,11 +145,24 @@ const Fill = (() => {
     });
     if (!coarse.length) return null;
 
+    // 粗い位置合わせがずれていると、一部の区画の対応を見落とす。求まった動きを出発点にして、もう一度探す
+    let fit = refine(base, second, coarse);
+    for (let k = 0; k < 2 && fit && fit.agree < 0.92; k++) {
+      const next = refine(base, second, fit.panels.map(p => p.m));
+      if (!next || next.agree < fit.agree + 0.02) break;
+      fit = next;
+    }
+    return fit && fit.agree >= MIN_AGREE ? fit : null;
+  }
+
+  /** だいたいの動き(guesses)のまわりを細かく調べて、板ごとの対応を求める。 */
+  function refine(base, second, guesses) {
+    const w = base.cols, h = base.rows;
     return scope(keep => {
       const k = Math.max(1, Math.sqrt(h / 560)); // 縦に長い画像でも、区画の数が増えすぎないように
       const best = new Map(); // 区画ごとに、いちばんよく似ていた対応
       let blocks;
-      for (const guess of coarse) {
+      for (const guess of guesses) {
         const m0 = keep(cv.matFromArray(3, 3, cv.CV_64F, guess)), moved = keep(new cv.Mat());
         cv.warpPerspective(second, moved, m0, size(w, h), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP);
         const found = matchBlocks(base, moved, { hw: 50, hh: 28, stepX: Math.round(50 * k), stepY: Math.round(35 * k), reach: 24 });
@@ -162,14 +175,14 @@ const Fill = (() => {
       const pairs = [...best.values()];
       const whole = fitPanel(pairs, w, h);
       if (!whole) return null;
-      const others = coarse.length > 1 && fitPanel(pairs.filter(p => whole.miss(p) > 5), w, h);
+      const others = guesses.length > 1 && fitPanel(pairs.filter(p => whole.miss(p) > 5), w, h);
       const cut = others && findStep(pairs, base, whole, others) || findCut(pairs, base, whole);
       const above = cut && fitPanel(pairs.filter(p => p.y < cut.at(p.x)), w, h);
       const below = cut && fitPanel(pairs.filter(p => p.y >= cut.at(p.x)), w, h);
       const panels = above && below ? [above, below] : [whole];
       const matched = pairs.map(p => ({ x: p.x, y: p.y, miss: panels[above && below && p.y >= cut.at(p.x) ? 1 : 0].miss(p) })).filter(p => p.miss < 10);
       const miss = matched.map(p => p.miss), tested = blocks.length;
-      if (miss.length < 12 || miss.length < tested * MIN_AGREE) return null;
+      if (miss.length < 12 || miss.length < tested * MIN_AGREE * 0.7) return null; // 少し足りないだけなら、探し直すと合うことがある
       const error = median(miss);
       return error > MAX_ERROR ? null : { panels, cut: above && below ? cut : null, error, agree: miss.length / tested,
         blocks, matched: matched.filter(p => p.miss < 4) };
@@ -345,63 +358,25 @@ const Fill = (() => {
    *   missing は、2枚のどちらにも写っていない所。位置が合わなければ null
    */
   function combine(baseData, baseCorners, secondData, secondCorners) {
-    const tryWith = c => c && Board.isUsable(c) ? overlay(baseData, baseCorners, secondData, c) : null;
-    return tryWith(secondCorners) || tryWith(locate(baseData, baseCorners, secondData));
-  }
-
-  /** 1枚目の四隅が、2枚目のどこに写っているかを、書かれた文字や枠の特徴点から探す。
-   *  2枚目の四隅を自動で選べなかったり、上下の板の片方だけを選んだりしたときに使う。見つからなければ null */
-  function locate(baseData, corners, secondData) {
-    return scope(keep => {
-      const look = (data, area) => {
-        const scale = 1000 / Math.max(data.width, data.height), rgba = keep(cv.matFromImageData(data));
-        const gray = keep(new cv.Mat()), im = keep(new cv.Mat()), mask = keep(new cv.Mat());
-        cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-        cv.resize(gray, im, size(Math.round(data.width * scale), Math.round(data.height * scale)), 0, 0, cv.INTER_AREA);
-        if (area) {
-          mask.create(im.rows, im.cols, cv.CV_8U);
-          mask.setTo(new cv.Scalar(0));
-          const poly = keep(cv.matFromArray(4, 1, cv.CV_32SC2, area.flatMap(p => [Math.round(p.x * scale), Math.round(p.y * scale)])));
-          cv.fillConvexPoly(mask, poly, new cv.Scalar(255));
-        }
-        const orb = keep(new cv.ORB(3000)), points = keep(new cv.KeyPointVector()), marks = keep(new cv.Mat());
-        orb.detectAndCompute(im, mask, points, marks);
-        return { scale, points, marks };
-      };
-      const a = look(baseData, corners), b = look(secondData, null);
-      if (a.marks.rows < 20 || b.marks.rows < 20) return null;
-      const matcher = keep(new cv.BFMatcher(cv.NORM_HAMMING, false)), found = keep(new cv.DMatchVectorVector()), pairs = [];
-      matcher.knnMatch(a.marks, b.marks, found, 2);
-      for (let i = 0; i < found.size(); i++) {
-        const two = found.get(i);
-        if (two.size() === 2) {
-          const m = two.get(0), n = two.get(1);
-          if (m.distance < 0.75 * n.distance) {
-            const p = a.points.get(m.queryIdx).pt, q = b.points.get(m.trainIdx).pt;
-            pairs.push({ x: p.x / a.scale, y: p.y / a.scale, u: q.x / b.scale, v: q.y / b.scale });
-          }
-        }
-        two.delete();
-      }
-      const limit = 6 / a.scale, m = homography(pairs, limit);
-      const near = m && pairs.filter(p => { const [u, v] = apply(m, p.x, p.y); return Math.hypot(u - p.u, v - p.v) < limit; });
-      if (!m || near.length < 25) return null;
-      return corners.map(c => { const [x, y] = apply(m, c.x, c.y); return { x, y }; });
-    });
-  }
-
-  function overlay(baseData, baseCorners, secondData, secondCorners) {
     const s = Board.outputSize(baseCorners, baseData.width, baseData.height), w = s.width, h = s.height;
     return scope(keep => {
-      const a = keep(Board.toRgb(baseData)), b = keep(Board.toRgb(secondData));
-      const base = keep(Board.rectify(a, baseCorners, s)), raw = keep(Board.rectify(b, secondCorners, s));
-      const seenA = Board.inside(baseData.width, baseData.height, baseCorners, s);
-      const seenB = Board.inside(secondData.width, secondData.height, secondCorners, s);
-      const ia = inkAndBackground(base, seenA), ib = inkAndBackground(raw, seenB);
-      keep(ia.ink); keep(ib.ink);
-      const fit = align(ia.ink, ib.ink);
+      const a = keep(Board.toRgb(baseData)), b = keep(Board.toRgb(secondData)), base = keep(Board.rectify(a, baseCorners, s));
+      const seenA = Board.inside(baseData.width, baseData.height, baseCorners, s), ia = inkAndBackground(base, seenA);
+      keep(ia.ink);
+
+      const tryWith = c => c && Board.isUsable(c) ? scope(own => {
+        const raw = own(Board.rectify(b, c, s)), ib = inkAndBackground(raw, Board.inside(secondData.width, secondData.height, c, s));
+        own(ib.ink);
+        const found = align(ia.ink, ib.ink);
+        return found && { ...found, corners: c };
+      }) : null;
+      let fit = tryWith(secondCorners);
+      if (!fit || fit.agree < 0.9) { // 2枚目の四隅がずれているのかもしれないので、文字から探した位置でも試し、よく合うほうを使う
+        const other = tryWith(locate(baseData, baseCorners, secondData));
+        if (other && (!fit || other.agree > fit.agree)) fit = other;
+      }
       if (!fit) return null;
-      const { out, valid, fine } = move(b, Board.toPhoto(secondCorners, s), w, h, fit);
+      const { out, valid, fine } = move(b, Board.toPhoto(fit.corners, s), w, h, fit);
       const second = keep(out), im = inkAndBackground(second);
       keep(im.ink);
 
@@ -446,6 +421,47 @@ const Fill = (() => {
       Board.blank(filled, known);
       Board.blank(marked, known);
       return { filled, marked, glare: nGlare / n, done: nDone / n, left: (nGlare - nDone) / n, missing: nMissing / n, error: fit.error, agree: fit.agree };
+    });
+  }
+
+  /** 1枚目の四隅が、2枚目のどこに写っているかを、書かれた文字や枠の特徴点から探す。
+   *  2枚目の四隅を自動で選べなかったり、上下の板の片方だけを選んだりしたときに使う。見つからなければ null */
+  function locate(baseData, corners, secondData) {
+    return scope(keep => {
+      const look = (data, area) => {
+        const scale = 1000 / Math.max(data.width, data.height), rgba = keep(cv.matFromImageData(data));
+        const gray = keep(new cv.Mat()), im = keep(new cv.Mat()), mask = keep(new cv.Mat());
+        cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+        cv.resize(gray, im, size(Math.round(data.width * scale), Math.round(data.height * scale)), 0, 0, cv.INTER_AREA);
+        if (area) {
+          mask.create(im.rows, im.cols, cv.CV_8U);
+          mask.setTo(new cv.Scalar(0));
+          const poly = keep(cv.matFromArray(4, 1, cv.CV_32SC2, area.flatMap(p => [Math.round(p.x * scale), Math.round(p.y * scale)])));
+          cv.fillConvexPoly(mask, poly, new cv.Scalar(255));
+        }
+        const orb = keep(new cv.ORB(3000)), points = keep(new cv.KeyPointVector()), marks = keep(new cv.Mat());
+        orb.detectAndCompute(im, mask, points, marks);
+        return { scale, points, marks };
+      };
+      const a = look(baseData, corners), b = look(secondData, null);
+      if (a.marks.rows < 20 || b.marks.rows < 20) return null;
+      const matcher = keep(new cv.BFMatcher(cv.NORM_HAMMING, false)), found = keep(new cv.DMatchVectorVector()), pairs = [];
+      matcher.knnMatch(a.marks, b.marks, found, 2);
+      for (let i = 0; i < found.size(); i++) {
+        const two = found.get(i);
+        if (two.size() === 2) {
+          const m = two.get(0), n = two.get(1);
+          if (m.distance < 0.75 * n.distance) {
+            const p = a.points.get(m.queryIdx).pt, q = b.points.get(m.trainIdx).pt;
+            pairs.push({ x: p.x / a.scale, y: p.y / a.scale, u: q.x / b.scale, v: q.y / b.scale });
+          }
+        }
+        two.delete();
+      }
+      const limit = 6 / a.scale, m = homography(pairs, limit);
+      const near = m && pairs.filter(p => { const [u, v] = apply(m, p.x, p.y); return Math.hypot(u - p.u, v - p.v) < limit; });
+      if (!m || near.length < 25) return null;
+      return corners.map(c => { const [x, y] = apply(m, c.x, c.y); return { x, y }; });
     });
   }
 
