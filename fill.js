@@ -155,13 +155,15 @@ const Fill = (() => {
       if (miss.length < 12 || miss.length < tested * MIN_AGREE) return null;
       const error = median(miss);
       return error > MAX_ERROR ? null : { panels, cut: above && below ? cut : null, error, agree: miss.length / tested,
-        trust: trustMap(found.blocks, matched.filter(p => p.miss < 4), w, h) };
+        blocks: found.blocks, matched: matched.filter(p => p.miss < 4) };
     });
   }
 
-  /** 場所ごとの、2枚の文字が一致している度合い(0 か 1 に近い値)。片方の板だけ書きかえられていたら、そこは2枚目で補わない。 */
-  function trustMap(blocks, matched, w, h) {
+  /** 場所ごとの、2枚の文字が一致している度合い(0 か 1 に近い値)。片方の板だけ書きかえられていたら、そこは2枚目で補わない。
+   *  どちらかの写真で反射している区画(hidden)は、文字が同じでも一致しないので、数えない。 */
+  function trustMap(fit, hidden, w, h) {
     const cell = 40, cols = Math.ceil(w / cell), rows = Math.ceil(h / cell), reach = 2 * 200 * 200, map = new Float32Array(cols * rows);
+    const [blocks, matched] = [fit.blocks, fit.matched].map(v => v.filter(p => !hidden(p)));
     const near = (list, x, y) => list.reduce((s, p) => s + Math.exp(-((p.x - x) ** 2 + 2 * (p.y - y) ** 2) / reach), 0);
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
       const x = (c + 0.5) * cell, y = (r + 0.5) * cell;
@@ -359,7 +361,11 @@ const Fill = (() => {
 
       const ratio = middle(ia.bg) / Math.max(1, middle(im.bg)); // 2枚の明るさをそろえる
       const gain = blurred(Float32Array.from(ia.bg, (v, i) => v - im.bg[i] * ratio), w, h, 5);
-      const glare = glareMap(ia.bg, w, h).map((v, i) => seenA[i] ? v : 0);
+      const glare = glareMap(ia.bg, w, h).map((v, i) => seenA[i] ? v : 0), glareB = glareMap(im.bg, w, h);
+      const trust = trustMap(fit, p => [-25, 0, 25].some(dx => [-20, 0, 20].some(dy => {
+        const i = (p.y + dy) * w + p.x + dx;
+        return glare[i] > 0.2 || glareB[i] > 0.2 || !valid[i];
+      })), w, h);
       const outside = blurred(Float32Array.from(seenA, v => 1 - v), w, h, 4); // 写真の端で、境目が目立たないように
       // 1枚目に見えている文字が2枚目にないなら、書き足された所なので、2枚目で上書きしない
       const inkA = ia.ink.data32F, inkB = im.ink.data32F;
@@ -367,7 +373,7 @@ const Fill = (() => {
       const mixes = new Float32Array(w * h);
       for (let i = 0; i < mixes.length; i++) {
         const shine = clip01((glare[i] - 0.2) / 0.4) * clip01((gain[i] - 6) / 14) * clip01(2 - lost[i] * 8);
-        valid[i] = valid[i] && fit.trust(i % w, Math.floor(i / w)) > 0.5 ? 1 : 0;
+        valid[i] = valid[i] && trust(i % w, Math.floor(i / w)) > 0.5 ? 1 : 0;
         mixes[i] = valid[i] * Math.max(shine, seenA[i] ? clip01(outside[i] * 2) : 1);
       }
       const filled = Board.flatten(base), other = Board.flatten(second, mixes).data, o = filled.data;

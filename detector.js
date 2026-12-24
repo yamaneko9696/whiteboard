@@ -8,6 +8,8 @@ const Detector = (() => {
   const AREA_WEIGHT = 2.4;     // 大きいほど、1段だけより上下2段をまとめて選ぶ
   const OUT = 0.08;            // 写真の外へはみ出してよい量(横幅に対する割合)。角だけ写っていない写真のため
   const REFINE = 10;           // 選んだ辺を、前後どれだけ動かして合わせ直すか
+  const ENDING = 0.5;          // 下の辺の外側が、板でない(暗い)ときの点数
+  const PAST_END = 1;          // 壁まで含めたときに引く点数
   const TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3;
 
   /** @return {左上, 右上, 右下, 左下} の配列。見つからなければ null */
@@ -56,7 +58,7 @@ const Detector = (() => {
         seen++;
         if (edge(x, y, side)) hit++;
       }
-      return seen < n / 2 ? 0 : hit / seen;
+      return seen < 0.3 * n ? 0 : hit / seen;
     }
 
     function candidates(side) {
@@ -84,10 +86,42 @@ const Detector = (() => {
       return p.x < -m || p.y < -m || p.x > w - 1 + m || p.y > h - 1 + m;
     };
 
+    /** 下の辺の候補が、板の終わり(その下は壁や床)か、上下の板の境目か。1 = 下がずっと暗い, 0 = 下も同じ明るさ。 */
+    function ending(line) {
+      const mean = (x, y, from, to) => {
+        let sum = 0, n = 0;
+        for (let o = from; o <= to; o += 5) {
+          const yy = Math.round(y - o);
+          if (inPhoto(x, yy)) { sum += at(x, yy); n++; }
+        }
+        return n > 2 ? sum / n : null;
+      };
+      const sum = [0], seen = [0];
+      for (let x = 0; x < w; x += 4) {
+        const y = line.a * x + line.b, o = mean(x, y, -45, -25), ok = o !== null && inPhoto(x, y);
+        const i = Math.min(mean(x, y, 8, 28) ?? 255, mean(x, y, 60, 90) ?? 255); // 反射の帯のふちを、板の終わりと間違えないように、少し奥の明るさも見る
+        sum.push(sum[sum.length - 1] + (ok ? Math.max(0, Math.min(1, (1 - o / Math.max(i, 1)) / 0.2)) : 0));
+        seen.push(seen[seen.length - 1] + (ok ? 1 : 0));
+      }
+      return (x0, x1) => {
+        const i = Math.max(0, Math.min(sum.length - 1, Math.round(x0 / 4))), j = Math.max(0, Math.min(sum.length - 1, Math.round(x1 / 4)));
+        const n = seen[j] - seen[i];
+        return n < 0.25 * (j - i) || n < 10 ? 0.5 : (sum[j] - sum[i]) / n; // 外側が写っていなければ、わからない
+      };
+    }
+
     const sides = [TOP, RIGHT, BOTTOM, LEFT].map(candidates);
+    for (const l of sides[BOTTOM]) {
+      l.ending = l.border ? () => 0.5 : ending(l);
+      l.wall = !l.border && l.score > 0.55 * w / 6 && l.ending(0.15 * w, 0.85 * w) > 0.75; // 板はここで終わっている
+    }
+    const middle = l => l.a * w / 2 + l.b;
     let best = null, bestScore = 0;
     for (const t of sides[TOP]) for (const b of sides[BOTTOM]) {
       if (b.a * w / 2 + b.b - t.a * w / 2 - t.b < 0.3 * h) continue;
+      // 板の終わりの線が間にあるなら、壁まで含めてしまっている
+      const y0 = middle(t) + 0.06 * h, y1 = middle(b) - 0.06 * h;
+      const past = sides[BOTTOM].some(l => l.wall && middle(l) > y0 && middle(l) < y1) ? PAST_END : 0;
       for (const l of sides[LEFT]) {
         const tl = cross(t, l), bl = cross(b, l);
         if (outside(tl) || outside(bl) || bl.y - tl.y < 0.25 * h) continue;
@@ -100,7 +134,8 @@ const Detector = (() => {
           if (tr.x - tl.x < 0.4 * w || br.x - bl.x < 0.4 * w) continue;
           const st = support(tl, tr, TOP, t), sb = support(bl, br, BOTTOM, b), sr = support(tr, br, RIGHT, r);
           if (Math.min(st, sb, sr) < 0.35) continue;
-          const score = st + sb + sl + sr + AREA_WEIGHT * area(tl, tr, br, bl) / (w * h);
+          const score = st + sb + sl + sr + AREA_WEIGHT * area(tl, tr, br, bl) / (w * h)
+            + ENDING * b.ending(bl.x, br.x) - past;
           if (score > bestScore) { bestScore = score; best = [t, r, b, l]; }
         }
       }
