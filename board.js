@@ -1,6 +1,7 @@
 'use strict';
 /* 画像処理。Java版 BoardProcessor.java を移したもの。色の順番だけ違う(Java は BGR、こちらは RGB)。 */
 const Board = (() => {
+  const EMPTY = 205;         // 写真に写っていない所を塗る灰色
   const OUTPUT_WIDTH = 2000; // 文字を消すカーネル(13px)などの値が、この幅を前提にしている
 
   const clip01 = v => Math.max(0, Math.min(1, v));
@@ -15,13 +16,26 @@ const Board = (() => {
     return { width: OUTPUT_WIDTH, height: Math.max(100, Math.min(4000, Math.round(OUTPUT_WIDTH * h / w))) };
   }
 
-  /** 射影変換で正面向きにする。 */
+  /** 射影変換で正面向きにする。四隅が写真の外にあるときは、写真の端の色で埋めておく(inside で見分ける)。 */
   function rectify(im, c, size) {
+    return warp(im, c, size, cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+  }
+
+  /** 正面向きの画像の各点が、写真に写っているか(1 / 0)。 */
+  function inside(width, height, c, size) {
+    const m = new cv.Mat(height, width, cv.CV_8U, new cv.Scalar(0)), e = 2;
+    const core = m.roi(new cv.Rect(e, e, width - 2 * e, height - 2 * e)); // 端の数pxは色がにじむので使わない
+    core.setTo(new cv.Scalar(1));
+    const out = warp(m, c, size, cv.INTER_NEAREST, cv.BORDER_CONSTANT);
+    try { return new Uint8Array(out.data); } finally { core.delete(); m.delete(); out.delete(); }
+  }
+
+  function warp(im, c, size, how, border) {
     const r = size.width - 1, b = size.height - 1;
     const src = cv.matFromArray(4, 1, cv.CV_32FC2, c.flatMap(p => [p.x, p.y]));
     const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, r, 0, r, b, 0, b]);
     const m = cv.getPerspectiveTransform(src, dst), out = new cv.Mat();
-    cv.warpPerspective(im, out, m, new cv.Size(size.width, size.height), cv.INTER_CUBIC);
+    cv.warpPerspective(im, out, m, new cv.Size(size.width, size.height), how, border, new cv.Scalar());
     src.delete(); dst.delete(); m.delete();
     return out;
   }
@@ -93,9 +107,19 @@ const Board = (() => {
 
   /** ImageData と四隅から、補正後の ImageData を作る。 */
   function correct(imageData, corners) {
-    const im = toRgb(imageData), flat = rectify(im, corners, outputSize(corners));
+    const size = outputSize(corners), im = toRgb(imageData), flat = rectify(im, corners, size);
     im.delete();
-    try { return flatten(flat); } finally { flat.delete(); }
+    try {
+      return blank(flatten(flat), inside(imageData.width, imageData.height, corners, size));
+    } finally {
+      flat.delete();
+    }
+  }
+
+  /** seen が 0 の所(写真に写っていない所)を灰色で塗る。何も書かれていない所と見分けるため。 */
+  function blank(image, seen) {
+    for (let i = 0; i < seen.length; i++) if (!seen[i]) image.data.fill(EMPTY, i * 4, i * 4 + 3);
+    return image;
   }
 
   function toRgb(imageData) {
@@ -122,5 +146,5 @@ const Board = (() => {
     });
   }
 
-  return { outputSize, rectify, backgroundOf, flatten, correct, toRgb, sortCorners, isUsable };
+  return { outputSize, rectify, inside, blank, backgroundOf, flatten, correct, toRgb, sortCorners, isUsable };
 })();
