@@ -367,9 +367,10 @@ const Fill = (() => {
         return glare[i] > 0.2 || glareB[i] > 0.2 || !valid[i];
       })), w, h);
       const outside = blurred(Float32Array.from(seenA, v => 1 - v), w, h, 4); // 写真の端で、境目が目立たないように
-      // 1枚目に見えている文字が2枚目にないなら、書き足された所なので、2枚目で上書きしない
+      // 1枚目に見えている文字が2枚目にないなら、書き足された所なので、2枚目で上書きしない。
+      // 反射の中のざらつきは文字ではないので、反射が強いほど、濃いものだけを文字とみなす
       const inkA = ia.ink.data32F, inkB = im.ink.data32F;
-      const lost = blurred(Float32Array.from(inkA, (v, i) => v > INK && inkB[i] < v * 0.4 ? 1 : 0), w, h, 6);
+      const lost = blurred(Float32Array.from(inkA, (v, i) => v > INK + 0.05 * glare[i] && inkB[i] < v * 0.4 ? 1 : 0), w, h, 6);
       const mixes = new Float32Array(w * h);
       for (let i = 0; i < mixes.length; i++) {
         const shine = clip01((glare[i] - 0.2) / 0.4) * clip01((gain[i] - 6) / 14) * clip01(2 - lost[i] * 8);
