@@ -47,7 +47,8 @@ const Detector = (() => {
 
     const inPhoto = (x, y) => x >= 3 && y >= 3 && x <= w - 4 && y <= h - 4;
 
-    /** 辺のうち、枠の線が見えている割合。写真の外に出ている部分は、見えないだけなので数えない。 */
+    /** 辺のうち、枠の線が見えている割合。写真の外に出ている部分は、見えないだけなので数えない。
+     *  ただし、縦の辺が半分も写っていなければ、となりの板の線かもしれないので使わない。 */
     function support(p, q, side, line) {
       if (line.border) return BORDER_SUPPORT;
       const n = 50;
@@ -58,7 +59,7 @@ const Detector = (() => {
         seen++;
         if (edge(x, y, side)) hit++;
       }
-      return seen < 0.3 * n ? 0 : hit / seen;
+      return seen < (side === LEFT || side === RIGHT ? 0.5 : 0.3) * n ? 0 : hit / seen;
     }
 
     function candidates(side) {
