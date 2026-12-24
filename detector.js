@@ -10,9 +10,9 @@ const Detector = (() => {
   const REFINE = 10;           // 選んだ辺を、前後どれだけ動かして合わせ直すか
   const ENDING = 0.5;          // 上と下の辺の外側が、板でない(暗い)ときの点数
   const PAST_END = 1;          // 壁まで含めたときに引く点数
-  // 探し方。slope: 上下の辺の傾きの上限, width: 板の幅の下限, support: 辺の線が見えている割合の下限, borders: 写真の端を使ってよい辺の数
+  // 探し方。slope: 上下の辺の傾きの上限, width: 板の幅の下限, support: 辺の線が見えている割合の下限, borders: 写真の端を使ってよい辺の数, split: 横に並んだ板を分けるか
   const USUAL = { slope: 0.6, width: 0.4, support: 0.35, borders: 2, keep: KEEP, inward: 0.05 };
-  const STEEP = { slope: 1.2, width: 0.22, support: 0.6, borders: 0, keep: 40, inward: 0.1 };
+  const STEEP = { slope: 1.2, width: 0.22, support: 0.6, borders: 0, keep: 40, inward: 0.1, split: true };
   const TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3;
 
   /** @return {左上, 右上, 右下, 左下} の配列。見つからなければ null */
@@ -150,6 +150,26 @@ const Detector = (() => {
       }
     }
     if (!best) return null;
+    if (how.split) best = split(best);
+
+    /** 横に並んだ2枚の白板をまとめて選んでいたら、間の縦の枠で分けて、大きく写っているほうを選ぶ。
+     *  枠は、左の板の右の辺と、右の板の左の辺が、少し離れて上から下まで並んだものとして探す(手書きの縦線は細いので当てはまらない)。 */
+    function split(whole) {
+      const [t, r, b, l] = whole, x = (steep, flat) => cross(flat, steep).x;
+      let best = whole, most = 1.1;
+      for (const e of sides[RIGHT]) for (const s of sides[LEFT]) {
+        if (e.border || s.border) continue;
+        const gaps = [t, b].map(f => x(s, f) - x(e, f));
+        if (Math.min(...gaps) < 0.008 * w || Math.max(...gaps) > 0.05 * w) continue;
+        if ([t, b].some(f => x(e, f) - x(l, f) < 0.06 * w || x(r, f) - x(s, f) < 0.06 * w)) continue;
+        const both = [support(cross(t, e), cross(b, e), RIGHT, e), support(cross(t, s), cross(b, s), LEFT, s)];
+        if (Math.min(...both) < 0.45 || both[0] + both[1] <= most) continue;
+        most = both[0] + both[1];
+        const near = [t, e, b, l], far = [t, r, b, s];
+        best = area(...corners(near)) >= area(...corners(far)) ? near : far;
+      }
+      return best;
+    }
 
     const smooth = (x, y) => {
       const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
