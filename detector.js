@@ -8,7 +8,7 @@ const Detector = (() => {
   const AREA_WEIGHT = 2.4;     // 大きいほど、1段だけより上下2段をまとめて選ぶ
   const OUT = 0.08;            // 写真の外へはみ出してよい量(横幅に対する割合)。角だけ写っていない写真のため
   const REFINE = 10;           // 選んだ辺を、前後どれだけ動かして合わせ直すか
-  const ENDING = 0.5;          // 下の辺の外側が、板でない(暗い)ときの点数
+  const ENDING = 0.5;          // 上と下の辺の外側が、板でない(暗い)ときの点数
   const PAST_END = 1;          // 壁まで含めたときに引く点数
   const TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3;
 
@@ -87,12 +87,12 @@ const Detector = (() => {
       return p.x < -m || p.y < -m || p.x > w - 1 + m || p.y > h - 1 + m;
     };
 
-    /** 下の辺の候補が、板の終わり(その下は壁や床)か、上下の板の境目か。1 = 下がずっと暗い, 0 = 下も同じ明るさ。 */
-    function ending(line) {
+    /** 上や下の辺の候補が、板の終わり(その外は天井や壁)か、上下の板の境目か。1 = 外がずっと暗い, 0 = 外も同じ明るさ。 */
+    function ending(line, side) {
       const mean = (x, y, from, to) => {
         let sum = 0, n = 0;
         for (let o = from; o <= to; o += 5) {
-          const yy = Math.round(y - o);
+          const yy = Math.round(y + (side === TOP ? o : -o));
           if (inPhoto(x, yy)) { sum += at(x, yy); n++; }
         }
         return n > 2 ? sum / n : null;
@@ -113,9 +113,10 @@ const Detector = (() => {
 
     const sides = [TOP, RIGHT, BOTTOM, LEFT].map(candidates);
     for (const l of sides[BOTTOM]) {
-      l.ending = l.border ? () => 0.5 : ending(l);
+      l.ending = l.border ? () => 0.5 : ending(l, BOTTOM);
       l.wall = !l.border && l.score > 0.55 * w / 6 && l.ending(0.15 * w, 0.85 * w) > 0.75; // 板はここで終わっている
     }
+    for (const l of sides[TOP]) l.ending = l.border ? () => 0.5 : ending(l, TOP);
     const middle = l => l.a * w / 2 + l.b;
     let best = null, bestScore = 0;
     for (const t of sides[TOP]) for (const b of sides[BOTTOM]) {
@@ -136,7 +137,7 @@ const Detector = (() => {
           const st = support(tl, tr, TOP, t), sb = support(bl, br, BOTTOM, b), sr = support(tr, br, RIGHT, r);
           if (Math.min(st, sb, sr) < 0.35) continue;
           const score = st + sb + sl + sr + AREA_WEIGHT * area(tl, tr, br, bl) / (w * h)
-            + ENDING * b.ending(bl.x, br.x) - past;
+            + ENDING * (b.ending(bl.x, br.x) + Math.min(0.5, t.ending(tl.x, tr.x))) - past;
           if (score > bestScore) { bestScore = score; best = [t, r, b, l]; }
         }
       }
