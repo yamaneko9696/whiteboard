@@ -377,7 +377,7 @@ const Fill = (() => {
         valid[i] = valid[i] && trust(i % w, Math.floor(i / w)) > 0.5 ? 1 : 0;
         mixes[i] = valid[i] * Math.max(shine, seenA[i] ? clip01(outside[i] * 2) : 1);
       }
-      const filled = Board.flatten(base), other = Board.flatten(second, mixes).data, o = filled.data;
+      const filled = Board.flatten(base), other = Board.flattenWhere(second, mixes).data, o = filled.data;
       const marked = new ImageData(w, h), k = marked.data;
       let nGlare = 0, nDone = 0, nMissing = 0;
       for (let i = 0; i < glare.length; i++) {

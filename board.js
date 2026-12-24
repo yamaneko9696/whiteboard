@@ -82,9 +82,29 @@ const Board = (() => {
     return out;
   }
 
-  /** 写真 / 背景 で明るさのむらを消し、反射の中ほど文字を濃くする。色のある線は、濃くせず色味を残す。
-   *  mask を渡すと、値が 0 の所は計算を省く。 */
-  function flatten(im, mask) {
+  /** flatten と同じ結果を、mask が 0 でない所だけ計算する。画像を小さく分け、要る所だけ処理して時間を減らす。 */
+  function flattenWhere(im, mask) {
+    const w = im.cols, h = im.rows, tile = 250, edge = 32; // edge は、背景を求めるときに周りを見る広さ
+    const out = new ImageData(w, h);
+    for (let y0 = 0; y0 < h; y0 += tile) for (let x0 = 0; x0 < w; x0 += tile) {
+      const x1 = Math.min(w, x0 + tile), y1 = Math.min(h, y0 + tile);
+      let used = false;
+      for (let y = y0; y < y1 && !used; y++) for (let x = x0; x < x1; x++) if (mask[y * w + x]) { used = true; break; }
+      if (!used) continue;
+      const l = Math.max(0, x0 - edge), t = Math.max(0, y0 - edge), r = Math.min(w, x1 + edge), b = Math.min(h, y1 + edge);
+      const view = im.roi(new cv.Rect(l, t, r - l, b - t)), part = view.clone(); // roi のままだと、行が続いていない
+      const done = flatten(part);
+      view.delete(); part.delete();
+      for (let y = y0; y < y1; y++) {
+        const from = ((y - t) * (r - l) + x0 - l) * 4;
+        out.data.set(done.data.subarray(from, from + (x1 - x0) * 4), (y * w + x0) * 4);
+      }
+    }
+    return out;
+  }
+
+  /** 写真 / 背景 で明るさのむらを消し、反射の中ほど文字を濃くする。色のある線は、濃くせず色味を残す。 */
+  function flatten(im) {
     const bg = background(im), bgGray = new cv.Mat(), smooth = new cv.Mat();
     cv.cvtColor(bg, bgGray, cv.COLOR_RGB2GRAY);
     cv.GaussianBlur(im, smooth, auto(), 0.6);
@@ -95,7 +115,6 @@ const Board = (() => {
     const t = tint(s, b, rows, cols);
     const out = new ImageData(cols, rows), o = out.data;
     for (let p = 0; p < g.length; p++) {
-      if (mask && !mask[p]) continue;
       const i = p * 3, glare = clip01((g[p] - 190) / 50); // 0 = 反射なし, 1 = 強い反射
       const power = 1.7 + 2.3 * glare, lift = 0.012 + 0.012 * glare;
       const r0 = clip01(s[i] / Math.max(b[i], 1) + lift);
@@ -157,5 +176,5 @@ const Board = (() => {
     });
   }
 
-  return { outputSize, rectify, toPhoto, inside, blank, backgroundOf, flatten, correct, toRgb, sortCorners, isUsable };
+  return { outputSize, rectify, toPhoto, inside, blank, backgroundOf, flatten, flattenWhere, correct, toRgb, sortCorners, isUsable };
 })();
