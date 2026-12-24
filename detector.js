@@ -153,7 +153,7 @@ const Detector = (() => {
 
     /** 枠の外側の線を選んでいたら、すぐ内側にある平行な線(枠と板の境目)へ寄せる。 */
     for (let side = 0; side < 4; side++) {
-      const limit = 0.035 * w, from = corners(best), j = (side + 1) % 4;
+      const limit = 0.05 * w, from = corners(best), j = (side + 1) % 4;
       let moved = 0, chosen = best[side];
       for (const l of sides[side]) {
         if (l.border) continue;
