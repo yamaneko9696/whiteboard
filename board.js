@@ -31,13 +31,24 @@ const Board = (() => {
   }
 
   function warp(im, c, size, how, border) {
-    const r = size.width - 1, b = size.height - 1;
-    const src = cv.matFromArray(4, 1, cv.CV_32FC2, c.flatMap(p => [p.x, p.y]));
-    const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, r, 0, r, b, 0, b]);
-    const m = cv.getPerspectiveTransform(src, dst), out = new cv.Mat();
+    const m = perspective(c, frame(size)), out = new cv.Mat();
     cv.warpPerspective(im, out, m, new cv.Size(size.width, size.height), how, border, new cv.Scalar());
-    src.delete(); dst.delete(); m.delete();
+    m.delete();
     return out;
+  }
+
+  const frame = ({ width: w, height: h }) => [{ x: 0, y: 0 }, { x: w - 1, y: 0 }, { x: w - 1, y: h - 1 }, { x: 0, y: h - 1 }];
+
+  /** 4点 from を 4点 to へ移す射影変換。 */
+  function perspective(from, to) {
+    const [p, q] = [from, to].map(c => cv.matFromArray(4, 1, cv.CV_32FC2, c.flatMap(v => [v.x, v.y])));
+    try { return cv.getPerspectiveTransform(p, q); } finally { p.delete(); q.delete(); }
+  }
+
+  /** 正面向きの画像の座標から、写真の座標へ戻す変換(9個の数)。 */
+  function toPhoto(c, size) {
+    const m = perspective(frame(size), c);
+    try { return Array.from(m.data64F); } finally { m.delete(); }
   }
 
   /** 細い線(文字)を消して、背景の明るさだけを推定する。 */
@@ -146,5 +157,5 @@ const Board = (() => {
     });
   }
 
-  return { outputSize, rectify, inside, blank, backgroundOf, flatten, correct, toRgb, sortCorners, isUsable };
+  return { outputSize, rectify, toPhoto, inside, blank, backgroundOf, flatten, correct, toRgb, sortCorners, isUsable };
 })();
