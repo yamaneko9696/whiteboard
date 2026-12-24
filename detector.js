@@ -6,6 +6,8 @@ const Detector = (() => {
   const KEEP = 22;             // 各辺で残す線の候補数
   const BORDER_SUPPORT = 0.45; // 写真の端を辺として使うときの点数
   const AREA_WEIGHT = 2.4;     // 大きいほど、1段だけより上下2段をまとめて選ぶ
+  const OUT = 0.08;            // 写真の外へはみ出してよい量(横幅に対する割合)。角だけ写っていない写真のため
+  const REFINE = 10;           // 選んだ辺を、前後どれだけ動かして合わせ直すか
   const TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3;
 
   /** @return {左上, 右上, 右下, 左下} の配列。見つからなければ null */
@@ -20,10 +22,7 @@ const Detector = (() => {
       cv.Canny(small, edges, 30, 90);
       cv.HoughLinesP(edges, found, 1, Math.PI / 360, 50, 70, 12);
       const c = search(new Uint8Array(small.data), small.cols, small.rows, new Int32Array(found.data32S));
-      return c && c.map(p => ({
-        x: Math.max(0, Math.min(width - 1, p.x / s)),
-        y: Math.max(0, Math.min(height - 1, p.y / s)),
-      }));
+      return c && c.map(p => ({ x: p.x / s, y: p.y / s })); // 写真の外に出ることもある
     } finally {
       for (const m of [rgba, gray, small, edges, found]) m.delete();
     }
@@ -44,16 +43,20 @@ const Detector = (() => {
       return false;
     }
 
-    /** 辺のうち、枠の線が見えている割合。 */
+    const inPhoto = (x, y) => x >= 3 && y >= 3 && x <= w - 4 && y <= h - 4;
+
+    /** 辺のうち、枠の線が見えている割合。写真の外に出ている部分は、見えないだけなので数えない。 */
     function support(p, q, side, line) {
       if (line.border) return BORDER_SUPPORT;
       const n = 50;
-      let hit = 0;
+      let hit = 0, seen = 0;
       for (let i = 0; i < n; i++) {
-        const f = (i + 0.5) / n;
-        if (edge(p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, side)) hit++;
+        const f = (i + 0.5) / n, x = p.x + (q.x - p.x) * f, y = p.y + (q.y - p.y) * f;
+        if (!inPhoto(x, y)) continue;
+        seen++;
+        if (edge(x, y, side)) hit++;
       }
-      return hit / n;
+      return seen < n / 2 ? 0 : hit / seen;
     }
 
     function candidates(side) {
@@ -77,7 +80,7 @@ const Detector = (() => {
     }
 
     const outside = p => {
-      const m = 0.03 * w;
+      const m = OUT * w;
       return p.x < -m || p.y < -m || p.x > w - 1 + m || p.y > h - 1 + m;
     };
 
@@ -104,6 +107,50 @@ const Detector = (() => {
     }
     if (!best) return null;
 
+    const smooth = (x, y) => {
+      const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+      return (at(ix, iy) * (1 - fx) + at(ix + 1, iy) * fx) * (1 - fy) + (at(ix, iy + 1) * (1 - fx) + at(ix + 1, iy + 1) * fx) * fy;
+    };
+
+    /** 短い線分から延ばした辺は、端へ行くほどずれる。辺全体の境目の点に合うように、傾きと位置を直す。 */
+    function refine(line, side) {
+      if (line.border) return line;
+      const from = corners(best)[side], to = corners(best)[(side + 1) % 4], n = 80, R = REFINE;
+      const flat = side === TOP || side === BOTTOM, sign = side === TOP || side === LEFT ? 1 : -1; // 内側へ向かう向き
+      const spots = [];
+      for (let i = 0; i < n; i++) {
+        const f = (i + 0.5) / n, x = from.x + (to.x - from.x) * f, y = from.y + (to.y - from.y) * f;
+        const u = flat ? x : y, v = line.a * u + line.b, rise = o => {
+          const c = v + sign * o;
+          return flat ? smooth(u, c + 2 * sign) - smooth(u, c - 2 * sign) : smooth(c + 2 * sign, u) - smooth(c - 2 * sign, u);
+        };
+        if (!inPhoto(flat ? u : v, flat ? v : u)) continue;
+        const r = [];
+        for (let o = -R - 1; o <= R + 1; o++) r.push(rise(o));
+        for (let o = 1; o < r.length - 1; o++) if (r[o] > 12 && r[o] >= r[o - 1] && r[o] > r[o + 1]) {
+          const bend = r[o - 1] - 2 * r[o] + r[o + 1];
+          spots.push({ f, u, o: o - R - 1 + (bend ? 0.5 * (r[o - 1] - r[o + 1]) / bend : 0) });
+        }
+      }
+      const tries = [];
+      for (let p = -R; p <= R; p++) for (let q = -R; q <= R; q++) {
+        let hit = 0;
+        for (const s of spots) if (Math.abs(p + (q - p) * s.f - s.o) < 1.2) hit++;
+        tries.push([p, q, hit]);
+      }
+      const top = Math.max(...tries.map(t => t[2]));
+      if (top < 15) return line;
+      // 枠には平行な線が何本もある。見え方が同じくらいなら、内側(板との境目)を選ぶ
+      const pick = tries.filter(t => t[2] >= 0.85 * top).reduce((a, t) => t[0] + t[1] > a[0] + a[1] ? t : a);
+      const used = spots.filter(s => Math.abs(pick[0] + (pick[1] - pick[0]) * s.f - s.o) < 1.5);
+      let su = 0, sv = 0, uu = 0, uv = 0;
+      for (const s of used) { su += s.u; sv += s.o; }
+      const mu = su / used.length, mv = sv / used.length;
+      for (const s of used) { uu += (s.u - mu) ** 2; uv += (s.u - mu) * (s.o - mv); }
+      const a = uu ? uv / uu : 0;
+      return { ...line, a: line.a + sign * a, b: line.b + sign * (mv - a * mu) };
+    }
+
     /** 枠の外側の線を選んでいたら、すぐ内側にある平行な線(枠と板の境目)へ寄せる。 */
     for (let side = 0; side < 4; side++) {
       const limit = 0.035 * w, from = corners(best), j = (side + 1) % 4;
@@ -120,6 +167,7 @@ const Detector = (() => {
       }
       best[side] = chosen;
     }
+    for (let k = 0; k < 2; k++) best = best.map((l, side) => refine(l, side));
     return corners(best);
   }
 
